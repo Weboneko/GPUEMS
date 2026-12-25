@@ -1,13 +1,17 @@
-//! Portable high-throughput 3D Yee FDTD solver backends (CPU reference + CubeCL GPU).
+//! Portable high-throughput 3D Yee FDTD solver backends (CPU reference + CubeCL CUDA/WGPU/HIP).
 
 pub mod backend;
 pub mod cpu;
+#[cfg(any(feature = "cuda", feature = "wgpu", feature = "hip"))]
+pub mod cubecl_backend;
 pub mod error;
 
 use gpuems_core::{BackendChoice, CompiledScene};
 
 pub use backend::{BackendInfo, FieldSlice2D, PortHistory, ProbeHistory, SolverBackend, StepStats};
 pub use cpu::CpuBackend;
+#[cfg(any(feature = "cuda", feature = "wgpu", feature = "hip"))]
+pub use cubecl_backend::CubeClBackend;
 pub use error::{SolverError, SolverResult};
 
 /// Construct a solver backend matching `choice`, returning a clear error if unavailable.
@@ -17,10 +21,82 @@ pub fn create_backend(
 ) -> SolverResult<Box<dyn SolverBackend>> {
     match choice {
         BackendChoice::Cpu => Ok(Box::new(CpuBackend::new(scene))),
-        other => Err(SolverError::BackendUnavailable(
-            other.label().into(),
-            "GPU runtime not enabled yet".into(),
+
+        #[cfg(feature = "cuda")]
+        BackendChoice::Cuda => {
+            use cubecl::cuda::{CudaDevice, CudaRuntime};
+            let device = CudaDevice::default();
+            let backend = CubeClBackend::<CudaRuntime>::new(
+                BackendChoice::Cuda,
+                device,
+                "CubeCL CUDA (Device 0)",
+                scene,
+            )?;
+            Ok(Box::new(backend))
+        }
+        #[cfg(not(feature = "cuda"))]
+        BackendChoice::Cuda => Err(SolverError::BackendUnavailable(
+            "CUDA".into(),
+            "built without `cuda` feature".into(),
         )),
+
+        #[cfg(feature = "wgpu")]
+        BackendChoice::Wgpu => {
+            use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
+            let device = WgpuDevice::default();
+            let backend = CubeClBackend::<WgpuRuntime>::new(
+                BackendChoice::Wgpu,
+                device,
+                "CubeCL WGPU (Default Adapter)",
+                scene,
+            )?;
+            Ok(Box::new(backend))
+        }
+        #[cfg(not(feature = "wgpu"))]
+        BackendChoice::Wgpu => Err(SolverError::BackendUnavailable(
+            "WGPU".into(),
+            "built without `wgpu` feature".into(),
+        )),
+
+        #[cfg(feature = "hip")]
+        BackendChoice::Rocm => {
+            use cubecl::hip::{HipDevice, HipRuntime};
+            let device = HipDevice::default();
+            let backend = CubeClBackend::<HipRuntime>::new(
+                BackendChoice::Rocm,
+                device,
+                "CubeCL ROCm/HIP (Device 0)",
+                scene,
+            )?;
+            Ok(Box::new(backend))
+        }
+        #[cfg(not(feature = "hip"))]
+        BackendChoice::Rocm => Err(SolverError::BackendUnavailable(
+            "ROCm".into(),
+            "built without `hip` feature (compile with --features hip on AMD ROCm)".into(),
+        )),
+    }
+}
+
+/// Relative L2 error between two field snapshots `(ex, ey, ez)`.
+pub fn relative_l2_error(
+    a: &(Vec<f32>, Vec<f32>, Vec<f32>),
+    b: &(Vec<f32>, Vec<f32>, Vec<f32>),
+) -> f64 {
+    let mut num = 0.0f64;
+    let mut den = 0.0f64;
+    for (va, vb) in [(&a.0, &b.0), (&a.1, &b.1), (&a.2, &b.2)] {
+        for (&x, &y) in va.iter().zip(vb.iter()) {
+            let d = (x - y) as f64;
+            num += d * d;
+            let r = x as f64;
+            den += r * r;
+        }
+    }
+    if den < 1e-30 {
+        num.sqrt()
+    } else {
+        (num / den).sqrt()
     }
 }
 
@@ -28,9 +104,71 @@ pub fn create_backend(
 mod tests {
     use super::*;
     use gpuems_core::{
-        Boundaries, C0, ExcitationSpec, FieldComponent, Grid3D, ProbeSpec, SceneSpec, SimSettings,
-        SourceSpec,
+        Boundaries, C0, ExcitationSpec, FieldComponent, Grid3D, MaterialSpec, PrimitiveKind,
+        PrimitiveSpec, ProbeSpec, SceneSpec, SimSettings, SourceSpec,
     };
+
+    fn make_cpml_parity_scene() -> CompiledScene {
+        let grid = Grid3D::uniform(40, 36, 32, 2e-3, 2e-3, 2e-3).unwrap();
+        let scene = SceneSpec {
+            name: "parity_cpml_dielectric".into(),
+            grid,
+            materials: vec![
+                MaterialSpec {
+                    name: "fr4".into(),
+                    eps_r: 4.4,
+                    mu_r: 1.0,
+                    sigma_e: 0.01,
+                    sigma_m: 0.0,
+                    pec: false,
+                    color: None,
+                },
+                MaterialSpec::pec("metal"),
+            ],
+            primitives: vec![
+                PrimitiveSpec {
+                    material: "fr4".into(),
+                    priority: 1,
+                    kind: PrimitiveKind::Box3D {
+                        start: [-12e-3, -10e-3, -6e-3],
+                        stop: [12e-3, 10e-3, 6e-3],
+                    },
+                },
+                PrimitiveSpec {
+                    material: "metal".into(),
+                    priority: 5,
+                    kind: PrimitiveKind::Box3D {
+                        start: [4e-3, -4e-3, -2e-3],
+                        stop: [10e-3, 4e-3, 2e-3],
+                    },
+                },
+            ],
+            boundaries: Boundaries::all_cpml(8),
+            excitation: ExcitationSpec::Gaussian {
+                f0: 2.5e9,
+                fc: 2.0e9,
+            },
+            sources: vec![SourceSpec {
+                field: FieldComponent::Ez,
+                start: [-4e-3, 0.0, 0.0],
+                stop: [-4e-3, 0.0, 0.0],
+                amplitude: 1.0,
+                hard: false,
+            }],
+            ports: vec![],
+            probes: vec![ProbeSpec {
+                name: "p0".into(),
+                pos: [0.0, 4e-3, 0.0],
+                field: FieldComponent::Ez,
+            }],
+            sim: SimSettings {
+                max_steps: 500,
+                end_energy_db: -100.0,
+                cfl_safety: 0.98,
+            },
+        };
+        CompiledScene::compile(&scene).unwrap()
+    }
 
     /// Verify analytical TE110 resonant frequency of a 60x40x20 mm PEC cavity via DFT.
     #[test]
@@ -80,7 +218,6 @@ mod tests {
         solver.step_batch(1800).unwrap();
 
         let samples = &solver.probe_histories()[0].samples;
-        // Direct DFT around [3.5 GHz, 5.5 GHz] to locate fundamental TE110 peak.
         let mut best_f = 0.0;
         let mut best_mag = 0.0;
         for step in 0..400 {
@@ -153,5 +290,58 @@ mod tests {
             "expected CPML to absorb wave below -35 dB, got {:.2} dB",
             s2.energy_db
         );
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn wgpu_matches_cpu_reference_with_cpml_and_dielectric() {
+        let compiled = make_cpml_parity_scene();
+        let mut cpu = CpuBackend::new(compiled.clone());
+        let mut gpu = create_backend(BackendChoice::Wgpu, compiled).unwrap();
+
+        let steps = 120;
+        let cpu_stats = cpu.step_batch(steps).unwrap();
+        let gpu_stats = gpu.step_batch(steps).unwrap();
+
+        let f_cpu = cpu.read_full_e_field().unwrap();
+        let f_gpu = gpu.read_full_e_field().unwrap();
+        let err = relative_l2_error(&f_cpu, &f_gpu);
+        eprintln!(
+            "[WGPU parity] L2 err = {err:.3e}, cpu_E={:.4e}, gpu_E={:.4e}, WGPU={:.1} MC/s",
+            cpu_stats.energy, gpu_stats.energy, gpu_stats.mcells_per_sec
+        );
+        assert!(err < 1e-4, "WGPU diverged from CPU reference: L2={err:.3e}");
+
+        // Verify probe history parity
+        let p_cpu = &cpu.probe_histories()[0].samples;
+        let p_gpu = &gpu.probe_histories()[0].samples;
+        assert_eq!(p_cpu.len(), p_gpu.len());
+        let max_p_diff = p_cpu
+            .iter()
+            .zip(p_gpu.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_p_diff < 1e-4, "WGPU probe mismatch: {max_p_diff:.3e}");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_matches_cpu_reference_with_cpml_and_dielectric() {
+        let compiled = make_cpml_parity_scene();
+        let mut cpu = CpuBackend::new(compiled.clone());
+        let mut gpu = create_backend(BackendChoice::Cuda, compiled).unwrap();
+
+        let steps = 120;
+        let cpu_stats = cpu.step_batch(steps).unwrap();
+        let gpu_stats = gpu.step_batch(steps).unwrap();
+
+        let f_cpu = cpu.read_full_e_field().unwrap();
+        let f_gpu = gpu.read_full_e_field().unwrap();
+        let err = relative_l2_error(&f_cpu, &f_gpu);
+        eprintln!(
+            "[CUDA parity] L2 err = {err:.3e}, cpu_E={:.4e}, gpu_E={:.4e}, CUDA={:.1} MC/s",
+            cpu_stats.energy, gpu_stats.energy, gpu_stats.mcells_per_sec
+        );
+        assert!(err < 1e-4, "CUDA diverged from CPU reference: L2={err:.3e}");
     }
 }

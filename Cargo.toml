@@ -21,6 +21,7 @@ mlua = { version = "0.12.3", features = ["luau", "serialize", "send"] }
 eframe = { version = "0.38.1", features = ["wgpu"] }
 egui-wgpu = "0.38.1"
 bytemuck = { version = "1", features = ["derive"] }
+cubecl = { version = "0.10.0", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = 3
