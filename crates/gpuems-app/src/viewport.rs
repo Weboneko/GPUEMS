@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, Stroke, Vec2,
-};
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec2};
 use eframe::egui_wgpu::{self, wgpu};
 use gpuems_core::{FieldQuantity, Grid3D, PrimitiveKind, PrimitiveSpec, SlicePlane};
 use gpuems_gpu::FieldSlice2D;
@@ -38,17 +36,23 @@ struct SliceUniforms {
     log_scale: u32,
     max_abs: f32,
     db_floor: f32,
-    _pad0: f32,
-    _pad1: f32,
+    uv_min_x: f32,
+    uv_min_y: f32,
+    uv_max_x: f32,
+    uv_max_y: f32,
+    has_axis_coords: u32,
+    _pad: u32,
 }
 
-/// Persistent wgpu pipeline & dynamic storage buffer stored in `egui_wgpu::CallbackResources`.
+/// Persistent wgpu pipeline & dynamic storage buffers stored in `egui_wgpu::CallbackResources`.
 pub struct FieldSliceGpuState {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     data_buf: wgpu::Buffer,
     data_cap: usize,
+    axis_buf: wgpu::Buffer,
+    axis_cap: usize,
     bind_group: wgpu::BindGroup,
 }
 
@@ -74,6 +78,16 @@ impl FieldSliceGpuState {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -125,8 +139,16 @@ impl FieldSliceGpuState {
         });
 
         let initial_cap = 1024usize;
-        let data_buf = create_field_storage_buf(device, initial_cap);
-        let bind_group = create_bind_group(device, &bind_group_layout, &uniform_buf, &data_buf);
+        let initial_axis_cap = 256usize;
+        let data_buf = create_storage_buf(device, "gpuems_slice_data", initial_cap);
+        let axis_buf = create_storage_buf(device, "gpuems_slice_axis", initial_axis_cap);
+        let bind_group = create_bind_group(
+            device,
+            &bind_group_layout,
+            &uniform_buf,
+            &data_buf,
+            &axis_buf,
+        );
 
         Self {
             pipeline,
@@ -134,6 +156,8 @@ impl FieldSliceGpuState {
             uniform_buf,
             data_buf,
             data_cap: initial_cap,
+            axis_buf,
+            axis_cap: initial_axis_cap,
             bind_group,
         }
     }
@@ -144,28 +168,43 @@ impl FieldSliceGpuState {
         queue: &wgpu::Queue,
         uniforms: SliceUniforms,
         data: &[f32],
+        axis_coords: &[f32],
     ) {
-        let needed = data.len().max(4);
-        if needed > self.data_cap {
-            self.data_cap = needed.next_power_of_two();
-            self.data_buf = create_field_storage_buf(device, self.data_cap);
+        let mut rebuild_bg = false;
+        let needed_data = data.len().max(4);
+        if needed_data > self.data_cap {
+            self.data_cap = needed_data.next_power_of_two();
+            self.data_buf = create_storage_buf(device, "gpuems_slice_data", self.data_cap);
+            rebuild_bg = true;
+        }
+        let needed_axis = axis_coords.len().max(4);
+        if needed_axis > self.axis_cap {
+            self.axis_cap = needed_axis.next_power_of_two();
+            self.axis_buf = create_storage_buf(device, "gpuems_slice_axis", self.axis_cap);
+            rebuild_bg = true;
+        }
+        if rebuild_bg {
             self.bind_group = create_bind_group(
                 device,
                 &self.bind_group_layout,
                 &self.uniform_buf,
                 &self.data_buf,
+                &self.axis_buf,
             );
         }
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         if !data.is_empty() {
             queue.write_buffer(&self.data_buf, 0, bytemuck::cast_slice(data));
         }
+        if !axis_coords.is_empty() {
+            queue.write_buffer(&self.axis_buf, 0, bytemuck::cast_slice(axis_coords));
+        }
     }
 }
 
-fn create_field_storage_buf(device: &wgpu::Device, cap_floats: usize) -> wgpu::Buffer {
+fn create_storage_buf(device: &wgpu::Device, label: &str, cap_floats: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("gpuems_slice_data"),
+        label: Some(label),
         size: (cap_floats * std::mem::size_of::<f32>()) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
@@ -177,6 +216,7 @@ fn create_bind_group(
     layout: &wgpu::BindGroupLayout,
     uniform_buf: &wgpu::Buffer,
     data_buf: &wgpu::Buffer,
+    axis_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("gpuems_slice_bg"),
@@ -190,6 +230,10 @@ fn create_bind_group(
                 binding: 1,
                 resource: data_buf.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: axis_buf.as_entire_binding(),
+            },
         ],
     })
 }
@@ -197,6 +241,7 @@ fn create_bind_group(
 struct FieldSliceCallback {
     uniforms: SliceUniforms,
     data: Arc<Vec<f32>>,
+    axis_coords: Arc<Vec<f32>>,
 }
 
 impl egui_wgpu::CallbackTrait for FieldSliceCallback {
@@ -209,7 +254,7 @@ impl egui_wgpu::CallbackTrait for FieldSliceCallback {
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         if let Some(state) = resources.get_mut::<FieldSliceGpuState>() {
-            state.upload(device, queue, self.uniforms, &self.data);
+            state.upload(device, queue, self.uniforms, &self.data, &self.axis_coords);
         }
         Vec::new()
     }
@@ -236,7 +281,7 @@ pub struct SliceFrame {
     pub max_val: f32,
 }
 
-/// Interactive hardware-accelerated wgpu field preview widget with geometry/grid overlays.
+/// Interactive hardware-accelerated wgpu 2D field preview with physical graded-mesh lookup.
 pub struct FieldViewport {
     pub plane: SlicePlane,
     pub slice_index: usize,
@@ -250,8 +295,9 @@ pub struct FieldViewport {
     pub pan: Vec2,
     pub slice_data: Option<SliceFrame>,
     pub grid: Option<Grid3D>,
-    pub primitives: Vec<(PrimitiveSpec, bool)>, // (spec, is_pec)
+    pub primitives: Vec<(PrimitiveSpec, bool)>,
     pub peak_display_scale: f32,
+    axis_coords_cache: Arc<Vec<f32>>,
 }
 
 impl Default for FieldViewport {
@@ -271,6 +317,7 @@ impl Default for FieldViewport {
             grid: None,
             primitives: Vec::new(),
             peak_display_scale: 1e-6,
+            axis_coords_cache: Arc::new(Vec::new()),
         }
     }
 }
@@ -287,11 +334,29 @@ impl FieldViewport {
         self.primitives = primitives;
         self.peak_display_scale = 1e-6;
         self.slice_data = None;
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+        self.rebuild_axis_coords();
+    }
+
+    fn rebuild_axis_coords(&mut self) {
+        let Some(g) = &self.grid else {
+            self.axis_coords_cache = Arc::new(Vec::new());
+            return;
+        };
+        let (u_lines, v_lines) = match self.plane {
+            SlicePlane::Xy => (&g.x, &g.y),
+            SlicePlane::Xz => (&g.x, &g.z),
+            SlicePlane::Yz => (&g.y, &g.z),
+        };
+        let mut buf = Vec::with_capacity(u_lines.len() + v_lines.len());
+        push_normalized(&mut buf, u_lines);
+        push_normalized(&mut buf, v_lines);
+        self.axis_coords_cache = Arc::new(buf);
     }
 
     pub fn update_slice(&mut self, slice: FieldSlice2D) {
         let cur_max = slice.min_val.abs().max(slice.max_val.abs());
-        // Smooth auto-gain decay so wave propagation stays crisp and readable.
         self.peak_display_scale = (self.peak_display_scale * 0.96).max(cur_max).max(1e-9);
         self.slice_data = Some(SliceFrame {
             width: slice.width,
@@ -311,11 +376,10 @@ impl FieldViewport {
         }
     }
 
-    /// Render the preview pane. Returns `true` if slice plane/index/quantity changed.
+    /// Render the 2D preview controls + viewport. Returns `true` if slice plane/index/quantity changed.
     pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
         let mut slice_changed = false;
 
-        // Controls header bar
         Frame::new()
             .fill(BG)
             .stroke(Stroke::new(1.0, BORDER))
@@ -323,10 +387,6 @@ impl FieldViewport {
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("WGPU PREVIEW").color(ACCENT));
-                    ui.separator();
-
-                    // Plane buttons
                     for p in SlicePlane::ALL {
                         let short = match p {
                             SlicePlane::Xy => "XY",
@@ -337,11 +397,13 @@ impl FieldViewport {
                             self.plane = p;
                             self.slice_index = self.max_index_for_plane(p) / 2;
                             self.peak_display_scale = 1e-6;
+                            self.zoom = 1.0;
+                            self.pan = Vec2::ZERO;
+                            self.rebuild_axis_coords();
                             slice_changed = true;
                         }
                     }
 
-                    // Slice slider
                     let max_idx = self.max_index_for_plane(self.plane);
                     if max_idx > 0 {
                         let mut idx = self.slice_index.min(max_idx);
@@ -358,7 +420,6 @@ impl FieldViewport {
 
                     ui.separator();
 
-                    // Field quantity selector
                     egui::ComboBox::from_id_salt("field_qty_combo")
                         .selected_text(self.quantity.label())
                         .width(64.0)
@@ -368,7 +429,6 @@ impl FieldViewport {
                                     .selectable_value(&mut self.quantity, q, q.label())
                                     .changed()
                                 {
-                                    // Switch to diverging for signed components, amber for magnitude
                                     self.colormap = match q {
                                         FieldQuantity::EMag | FieldQuantity::HMag => {
                                             Colormap::Amber
@@ -381,7 +441,6 @@ impl FieldViewport {
                             }
                         });
 
-                    // Colormap selector
                     egui::ComboBox::from_id_salt("colormap_combo")
                         .selected_text(self.colormap.label())
                         .width(92.0)
@@ -413,7 +472,6 @@ impl FieldViewport {
                 });
             });
 
-        // Main GPU viewport well
         Frame::new()
             .fill(BG_DARK)
             .stroke(Stroke::new(1.0, BORDER))
@@ -424,47 +482,76 @@ impl FieldViewport {
                 let (outer_rect, response) =
                     ui.allocate_exact_size(avail.max(Vec2::splat(64.0)), egui::Sense::drag());
 
-                // Zoom with scroll wheel & pan with drag
+                // Cursor-centered smooth zoom without stretching or explosion
                 if response.hovered() {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.01 {
-                        let factor = (1.0 + scroll * 0.0025).clamp(0.5, 2.0);
-                        self.zoom = (self.zoom * factor).clamp(0.25, 12.0);
+                        let old_zoom = self.zoom;
+                        let factor = (1.0 + scroll * 0.0025).clamp(0.7, 1.45);
+                        let new_zoom = (old_zoom * factor).clamp(0.2, 40.0);
+                        let actual_factor = new_zoom / old_zoom;
+                        if let Some(cursor) = response.hover_pos() {
+                            let quad_center = outer_rect.center() + self.pan;
+                            let offset = cursor - quad_center;
+                            self.pan -= offset * (actual_factor - 1.0);
+                        }
+                        self.zoom = new_zoom;
                     }
                 }
                 if response.dragged() {
                     self.pan += response.drag_delta();
                 }
 
-                // Compute aspect-correct quad rect inside outer_rect
                 let quad_rect = self.compute_quad_rect(outer_rect);
+                let clipped_rect = quad_rect.intersect(outer_rect);
 
-                // Dispatch custom wgpu field slice shader callback!
                 if let Some(frame) = &self.slice_data {
                     let w = frame.width;
                     let h = frame.height;
                     let min_v = frame.min_val;
                     let max_v = frame.max_val;
-                    let uniforms = SliceUniforms {
-                        width: w as u32,
-                        height: h as u32,
-                        colormap: self.colormap as u32,
-                        log_scale: u32::from(self.log_scale),
-                        max_abs: self.peak_display_scale,
-                        db_floor: self.db_floor,
-                        _pad0: 0.0,
-                        _pad1: 0.0,
-                    };
-                    let cb = egui_wgpu::Callback::new_paint_callback(
-                        quad_rect.intersect(outer_rect),
-                        FieldSliceCallback {
-                            uniforms,
-                            data: Arc::clone(&frame.data),
-                        },
-                    );
-                    ui.painter().with_clip_rect(outer_rect).add(cb);
 
-                    // Draw crisp outer frame, optional grid, and geometry overlays
+                    if clipped_rect.is_positive()
+                        && quad_rect.width() > 1e-3
+                        && quad_rect.height() > 1e-3
+                    {
+                        let uv_min_x = (clipped_rect.left() - quad_rect.left()) / quad_rect.width();
+                        let uv_max_x =
+                            (clipped_rect.right() - quad_rect.left()) / quad_rect.width();
+                        // Screen Y grows downward; physical V grows upward (bottom = 0, top = 1).
+                        let uv_min_y =
+                            (quad_rect.bottom() - clipped_rect.bottom()) / quad_rect.height();
+                        let uv_max_y =
+                            (quad_rect.bottom() - clipped_rect.top()) / quad_rect.height();
+
+                        let has_axis_coords =
+                            u32::from(self.axis_coords_cache.len() == w + h);
+
+                        let uniforms = SliceUniforms {
+                            width: w as u32,
+                            height: h as u32,
+                            colormap: self.colormap as u32,
+                            log_scale: u32::from(self.log_scale),
+                            max_abs: self.peak_display_scale,
+                            db_floor: self.db_floor,
+                            uv_min_x,
+                            uv_min_y,
+                            uv_max_x,
+                            uv_max_y,
+                            has_axis_coords,
+                            _pad: 0,
+                        };
+                        let cb = egui_wgpu::Callback::new_paint_callback(
+                            clipped_rect,
+                            FieldSliceCallback {
+                                uniforms,
+                                data: Arc::clone(&frame.data),
+                                axis_coords: Arc::clone(&self.axis_coords_cache),
+                            },
+                        );
+                        ui.painter().with_clip_rect(outer_rect).add(cb);
+                    }
+
                     let painter = ui.painter().with_clip_rect(outer_rect);
                     painter.rect_stroke(
                         quad_rect,
@@ -480,10 +567,10 @@ impl FieldViewport {
                         self.paint_geometry_overlay(&painter, quad_rect);
                     }
 
-                    // Bottom-left HUD scale readout
                     let hud = format!(
-                        "{} [{w}x{h}]  min:{min_v:+.2e}  max:{max_v:+.2e}  scale:{:.2e}",
+                        "{} [{w}x{h}]  zoom:{:.2}x  min:{min_v:+.2e}  max:{max_v:+.2e}  scale:{:.2e}",
                         self.quantity.label(),
+                        self.zoom,
                         self.peak_display_scale
                     );
                     painter.text(
@@ -547,7 +634,7 @@ impl FieldViewport {
         let v1 = *v_lines.last().unwrap();
         let stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 22));
 
-        let u_step = (u_lines.len() / 48).max(1);
+        let u_step = (u_lines.len() / 64).max(1);
         for &u in u_lines.iter().step_by(u_step) {
             let t = ((u - u0) / (u1 - u0).max(1e-12)) as f32;
             let x = rect.left() + t * rect.width();
@@ -556,7 +643,7 @@ impl FieldViewport {
                 stroke,
             );
         }
-        let v_step = (v_lines.len() / 48).max(1);
+        let v_step = (v_lines.len() / 64).max(1);
         for &v in v_lines.iter().step_by(v_step) {
             let t = ((v - v0) / (v1 - v0).max(1e-12)) as f32;
             let y = rect.bottom() - t * rect.height();
@@ -590,12 +677,19 @@ impl FieldViewport {
             )
         };
 
+        // Allow small tolerance so zero-thickness metal planes show when near cut
+        let tol = match self.plane {
+            SlicePlane::Xy => g.dz_primal()[self.slice_index.min(g.nz() - 1)] as f64 * 0.6,
+            SlicePlane::Xz => g.dy_primal()[self.slice_index.min(g.ny() - 1)] as f64 * 0.6,
+            SlicePlane::Yz => g.dx_primal()[self.slice_index.min(g.nx() - 1)] as f64 * 0.6,
+        };
+
         for (prim, is_pec) in &self.primitives {
             let (pmin, pmax) = prim.kind.aabb();
             let intersects = match self.plane {
-                SlicePlane::Xy => slice_coord >= pmin[2] && slice_coord <= pmax[2],
-                SlicePlane::Xz => slice_coord >= pmin[1] && slice_coord <= pmax[1],
-                SlicePlane::Yz => slice_coord >= pmin[0] && slice_coord <= pmax[0],
+                SlicePlane::Xy => slice_coord >= pmin[2] - tol && slice_coord <= pmax[2] + tol,
+                SlicePlane::Xz => slice_coord >= pmin[1] - tol && slice_coord <= pmax[1] + tol,
+                SlicePlane::Yz => slice_coord >= pmin[0] - tol && slice_coord <= pmax[0] + tol,
             };
             if !intersects {
                 continue;
@@ -636,5 +730,14 @@ impl FieldViewport {
                 }
             }
         }
+    }
+}
+
+fn push_normalized(out: &mut Vec<f32>, lines: &[f64]) {
+    let lo = lines.first().copied().unwrap_or(0.0);
+    let hi = lines.last().copied().unwrap_or(1.0);
+    let span = (hi - lo).max(1e-12);
+    for &v in lines {
+        out.push(((v - lo) / span) as f32);
     }
 }
