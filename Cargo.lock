@@ -2050,6 +2050,7 @@ dependencies = [
  "gpuems-gpu",
  "gpuems-lua",
  "gpuems-openems",
+ "gpuems-qucs",
  "rfd",
 ]
 

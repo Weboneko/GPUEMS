@@ -9,11 +9,18 @@ use gpuems_lua::{PRESETS, eval_scene_named};
 use crate::console::{ConsolePanel, LogLevel};
 use crate::editor::LuauEditor;
 use crate::plots::{SParamPlotView, farfield_polar_ui};
+use crate::schematic_ui::{SchematicAction, SchematicWorkspace};
 use crate::theme::{ACCENT, BG, BORDER, OK, TEXT, TEXT_MUTED, accent_button, apply_theme};
 use crate::viewport::{FieldSliceGpuState, FieldViewport};
 use crate::viewport3d::{Scene3DGpuState, Viewport3D};
 use crate::worker::{SolverWorker, WorkerCmd, WorkerEvent};
 use gpuems_openems::SParamMatrix;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppMode {
+    Em3D,
+    Schematic,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewTab {
@@ -24,6 +31,7 @@ enum PreviewTab {
 }
 
 pub struct GpuemsApp {
+    mode: AppMode,
     project: ProjectFile,
     project_path: Option<PathBuf>,
     selected_preset: usize,
@@ -31,6 +39,7 @@ pub struct GpuemsApp {
     running: bool,
     preview_tab: PreviewTab,
 
+    schematic_ws: SchematicWorkspace,
     editor: LuauEditor,
     viewport: FieldViewport,
     viewport3d: Viewport3D,
@@ -72,12 +81,14 @@ impl GpuemsApp {
         let project = ProjectFile::new(initial_preset.label, format!("{}.luau", initial_preset.id));
 
         let mut app = Self {
+            mode: AppMode::Em3D,
             project,
             project_path: None,
             selected_preset: 0,
             backend: BackendChoice::Cuda,
             running: false,
             preview_tab: PreviewTab::Slice2D,
+            schematic_ws: SchematicWorkspace::default(),
             editor: LuauEditor::new(
                 initial_preset.source.to_owned(),
                 format!("{}.luau", initial_preset.id),
@@ -328,6 +339,26 @@ impl GpuemsApp {
                     );
                     ui.separator();
 
+                    // Top-level mode switch: [SCHEMATIC MODE | 3D EM MODE]
+                    if accent_button(ui, "SCHEMATIC MODE", self.mode == AppMode::Schematic)
+                        .clicked()
+                    {
+                        self.mode = AppMode::Schematic;
+                    }
+                    if accent_button(ui, "3D EM MODE", self.mode == AppMode::Em3D).clicked() {
+                        self.mode = AppMode::Em3D;
+                    }
+                    ui.separator();
+
+                    if self.mode == AppMode::Schematic {
+                        ui.label(
+                            RichText::new("QUCS-STYLE RF EDITOR  |  LIVE <2ms ANALYTICAL PREVIEW  |  1-CLICK COMPILE TO LUAU & CUDA")
+                                .color(TEXT_MUTED)
+                                .small(),
+                        );
+                        return;
+                    }
+
                     if accent_button(ui, "OPEN", false).clicked() {
                         self.open_project_dialog();
                     }
@@ -461,6 +492,39 @@ impl eframe::App for GpuemsApp {
             .show(ui, |ui| {
                 self.top_toolbar(ui);
             });
+
+        // Full-screen SCHEMATIC MODE when selected in top bar
+        if self.mode == AppMode::Schematic {
+            match self.schematic_ws.ui(ui) {
+                SchematicAction::None => {}
+                SchematicAction::CompileTo3dEm { luau_source, name } => {
+                    let fname = format!("{}.luau", name.to_ascii_lowercase().replace(' ', "_"));
+                    self.editor.set_source(luau_source, fname);
+                    self.mode = AppMode::Em3D;
+                    self.preview_tab = PreviewTab::View3D;
+                    self.compile_and_load(false);
+                }
+                SchematicAction::ExportFastSnp(mat) => {
+                    let ext = mat.file_extension();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name(format!("schematic.{ext}"))
+                        .add_filter("Touchstone S-Parameters", &[ext.as_str(), "s2p", "s1p"])
+                        .save_file()
+                    {
+                        match mat.export_file(&path) {
+                            Ok(()) => self.console.push(
+                                LogLevel::Info,
+                                format!("Exported analytical Touchstone -> {}", path.display()),
+                            ),
+                            Err(e) => self
+                                .console
+                                .push(LogLevel::Error, format!("Touchstone export failed: {e}")),
+                        }
+                    }
+                }
+            }
+            return;
+        }
 
         // Left Pane: Luau Script Editor
         let mut reload_triggered = false;

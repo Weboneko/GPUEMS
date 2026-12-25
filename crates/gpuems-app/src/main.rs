@@ -4,6 +4,7 @@ mod app;
 mod console;
 mod editor;
 mod plots;
+mod schematic_ui;
 mod theme;
 mod viewport;
 mod viewport3d;

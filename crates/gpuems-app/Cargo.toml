@@ -13,6 +13,7 @@ gpuems-core = { path = "../gpuems-core" }
 gpuems-lua = { path = "../gpuems-lua" }
 gpuems-gpu = { path = "../gpuems-gpu" }
 gpuems-openems = { path = "../gpuems-openems" }
+gpuems-qucs = { path = "../gpuems-qucs" }
 eframe.workspace = true
 bytemuck.workspace = true
 rfd = "0.18.0"
