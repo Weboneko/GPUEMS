@@ -13,6 +13,9 @@ pub enum OpenEmsError {
 
     #[error("invalid field array length: expected {expected}, got {actual}")]
     InvalidFieldLength { expected: usize, actual: usize },
+
+    #[error("invalid PCB export geometry: {0}")]
+    InvalidExport(String),
 }
 
 pub type OpenEmsResult<T> = Result<T, OpenEmsError>;

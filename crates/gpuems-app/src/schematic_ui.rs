@@ -347,6 +347,10 @@ impl SchematicWorkspace {
         &self.fast_sparam
     }
 
+    pub fn layout_preview(&self) -> &PhysicalLayout {
+        &self.layout_preview
+    }
+
     pub fn status_summary(&self) -> String {
         format!(
             "FAST RF: {:.2} ms | {} comps | {} wires | {} traces | {} custom parts",

@@ -6,7 +6,7 @@ use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke};
 use gpuems_core::{BackendChoice, ProjectFile, ProjectMode, SceneSpec};
 use gpuems_gpu::{BackendInfo, FarFieldPattern, StepStats};
 use gpuems_lua::eval_scene_named;
-use gpuems_openems::SParamMatrix;
+use gpuems_openems::{PcbExportData, SParamMatrix, export_gerber_package, export_kicad_pcb};
 use gpuems_qucs::Schematic;
 
 use crate::console::{ConsolePanel, LogLevel};
@@ -509,6 +509,106 @@ impl GpuemsApp {
         self.worker.send(WorkerCmd::ExportVtr(path));
     }
 
+    fn active_pcb_export_data(&mut self) -> Option<PcbExportData> {
+        match self.mode {
+            AppMode::Schematic => {
+                let lay = self.schematic_ws.layout_preview();
+                if lay.boxes.is_empty() {
+                    self.console.push(
+                        LogLevel::Warn,
+                        "Add microstrip/antenna components in Schematic Mode before exporting PCB.",
+                    );
+                    return None;
+                }
+                Some(lay.to_pcb_export_data(
+                    &self.schematic_ws.schematic.name,
+                    self.schematic_ws.schematic.substrate.h_mm,
+                ))
+            }
+            AppMode::Em3D | AppMode::Projects => {
+                let Some(scene) = self.active_scene.as_ref() else {
+                    self.console.push(
+                        LogLevel::Warn,
+                        "Compile a 3D EM scene (or switch to Schematic Mode) before exporting PCB.",
+                    );
+                    return None;
+                };
+                match PcbExportData::from_scene(scene) {
+                    Ok(data) => Some(data),
+                    Err(e) => {
+                        self.console
+                            .push(LogLevel::Error, format!("PCB extraction failed: {e}"));
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    fn export_kicad_pcb_dialog(&mut self) {
+        let Some(data) = self.active_pcb_export_data() else {
+            return;
+        };
+        let default_name = format!(
+            "{}.kicad_pcb",
+            data.name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                })
+                .collect::<String>()
+        );
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(default_name)
+            .add_filter("KiCad PCB", &["kicad_pcb"])
+            .save_file()
+        {
+            match export_kicad_pcb(&data, &path) {
+                Ok(()) => self.console.push(
+                    LogLevel::Info,
+                    format!(
+                        "Exported KiCad PCB ({} F.Cu regions, {} vias, {} ports) -> {}",
+                        data.top_copper.len(),
+                        data.vias.len(),
+                        data.ports.len(),
+                        path.display()
+                    ),
+                ),
+                Err(e) => self
+                    .console
+                    .push(LogLevel::Error, format!("KiCad PCB export failed: {e}")),
+            }
+        }
+    }
+
+    fn export_gerber_dialog(&mut self) {
+        let Some(data) = self.active_pcb_export_data() else {
+            return;
+        };
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Select Output Folder for RS-274X Gerber + Excellon Package")
+            .pick_folder()
+        {
+            match export_gerber_package(&data, &dir) {
+                Ok(files) => self.console.push(
+                    LogLevel::Info,
+                    format!(
+                        "Exported {} Gerber/Excellon CAM files ({} F.Cu regions, {} vias) -> {}",
+                        files.len(),
+                        data.top_copper.len(),
+                        data.vias.len(),
+                        dir.display()
+                    ),
+                ),
+                Err(e) => self
+                    .console
+                    .push(LogLevel::Error, format!("Gerber export failed: {e}")),
+            }
+        }
+    }
+
     fn drain_worker_events(&mut self) {
         // Coalesce queued Frame/SliceOnly events so only the freshest slice uploads per UI frame.
         let mut latest_frame = None;
@@ -762,6 +862,8 @@ impl GpuemsApp {
                     let mut do_export_csx = false;
                     let mut do_export_vtr = false;
                     let mut do_export_fast_snp = false;
+                    let mut do_export_kicad = false;
+                    let mut do_export_gerber = false;
                     ui.menu_button("EXPORT", |ui| {
                         if ui.button("3D EM Touchstone (.sNp)...").clicked() {
                             do_export_snp = true;
@@ -773,6 +875,15 @@ impl GpuemsApp {
                         }
                         if ui.button("VTK Field Volume (.vtr)...").clicked() {
                             do_export_vtr = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("KiCad PCB (.kicad_pcb)...").clicked() {
+                            do_export_kicad = true;
+                            ui.close();
+                        }
+                        if ui.button("Gerber + Drill Package (Folder)...").clicked() {
+                            do_export_gerber = true;
                             ui.close();
                         }
                         ui.separator();
@@ -815,6 +926,12 @@ impl GpuemsApp {
                     if do_export_fast_snp {
                         let mat = self.schematic_ws.fast_sparam().clone();
                         self.export_fast_snp(&mat);
+                    }
+                    if do_export_kicad {
+                        self.export_kicad_pcb_dialog();
+                    }
+                    if do_export_gerber {
+                        self.export_gerber_dialog();
                     }
 
                     ui.separator();

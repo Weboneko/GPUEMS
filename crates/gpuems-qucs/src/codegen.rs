@@ -69,6 +69,66 @@ pub struct PhysicalLayout {
     pub board_max: [f64; 2],
 }
 
+impl PhysicalLayout {
+    /// Convert this synthesized planar RF layout into a neutral `PcbExportData`
+    /// ready for RS-274X Gerber/Excellon and KiCad `.kicad_pcb` export.
+    pub fn to_pcb_export_data(
+        &self,
+        name: impl Into<String>,
+        thickness_mm: f64,
+    ) -> gpuems_openems::PcbExportData {
+        let top_copper = self
+            .boxes
+            .iter()
+            .map(|b| gpuems_openems::PcbRect::normalized(b.x0, b.y0, b.x1, b.y1, b.label.clone()))
+            .collect();
+        let top_cutouts = self
+            .cutouts
+            .iter()
+            .map(|c| gpuems_openems::PcbRect::normalized(c.x0, c.y0, c.x1, c.y1, c.label.clone()))
+            .collect();
+        let vias = self
+            .vias
+            .iter()
+            .map(|v| {
+                let drill_mm = (2.0 * v.radius).max(0.20);
+                gpuems_openems::PcbVia {
+                    x: v.x,
+                    y: v.y,
+                    drill_mm,
+                    pad_mm: drill_mm + 0.30,
+                }
+            })
+            .collect();
+        let ports = self
+            .ports
+            .iter()
+            .map(|p| gpuems_openems::PcbPort {
+                id: p.id,
+                x: p.x,
+                y: p.y,
+                width_mm: p.width.max(0.60),
+                height_mm: p.width.max(0.60),
+                z0: p.z0,
+                excite: p.excite,
+            })
+            .collect();
+
+        gpuems_openems::PcbExportData {
+            name: name.into(),
+            board_min: self.board_min,
+            board_max: self.board_max,
+            thickness_mm: thickness_mm.max(0.05),
+            has_bottom_ground: true,
+            top_copper,
+            top_cutouts,
+            bottom_copper: Vec::new(),
+            vias,
+            ports,
+        }
+    }
+}
+
 /// Synthesize a physical 2D/3D microstrip copper layout from a connected RF schematic.
 pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
     build_physical_layout_with_parts(sch, &PartLibrary::default())

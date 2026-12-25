@@ -204,5 +204,29 @@ mod tests {
         lib.insert(def);
         let mat = simulate_fast_with_parts(&s2, &lib);
         assert_eq!(mat.num_ports, 1);
+
+        // Verify schematic physical layout exports cleanly to Gerber & KiCad
+        let layout = build_physical_layout_with_parts(&s2, &lib);
+        let pcb = layout.to_pcb_export_data(&s2.name, s2.substrate.h_mm);
+        assert!(!pcb.top_copper.is_empty());
+        let kicad = gpuems_openems::pcb_to_kicad_string(&pcb);
+        assert!(kicad.contains("(kicad_pcb"));
+        assert!(kicad.contains("\"F.Cu\""));
+
+        // Verify real 3D EM single-layer 4x4 patch array Luau scene exports cleanly to PCB
+        let eval = gpuems_lua::eval_scene_named(
+            include_str!("../../../examples/patch_array_4x4_5g8/scene.luau"),
+            "patch_array_4x4_5g8/scene.luau",
+        )
+        .expect("patch_array_4x4_5g8 scene.luau must evaluate");
+        let array_pcb =
+            gpuems_openems::PcbExportData::from_scene(&eval.scene).expect("array PCB export");
+        assert!(array_pcb.has_bottom_ground);
+        assert_eq!(array_pcb.top_copper.len(), 189);
+        assert_eq!(array_pcb.ports.len(), 1);
+        assert!((array_pcb.thickness_mm - 0.76).abs() < 1e-6);
+        let array_gerber = gpuems_openems::gerber_top_copper(&array_pcb);
+        assert!(array_gerber.contains("G36*"));
+        assert!(array_gerber.contains("M02*"));
     }
 }
