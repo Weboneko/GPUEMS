@@ -1,8 +1,8 @@
 # GPUEMS
 
-A portable GPU-accelerated 3D Yee FDTD electromagnetic simulator and desktop front-end built in Rust, featuring **Luau** scripting, JSON projects, and clean process/file-format interoperability with **OpenEMS / CSXCAD**.
+A portable GPU-accelerated 3D Yee FDTD electromagnetic simulator and desktop front-end built in Rust, featuring **Luau** scripting, a Qucs-style RF schematic & fast analytical S-parameter workbench, JSON projects, and clean process/file-format interoperability with **OpenEMS / CSXCAD**.
 
-Licensed under **Apache-2.0** (strictly isolated from GPL-3.0 OpenEMS/CSXCAD via CSX XML, VTK `.vtr`, Touchstone `.s1p`, and external CLI execution).
+Licensed under **Apache-2.0** (strictly isolated from GPL-3.0 OpenEMS/CSXCAD via CSX XML, VTK `.vtr`, Touchstone `.sNp`, and external CLI execution).
 
 ---
 
@@ -12,9 +12,19 @@ Licensed under **Apache-2.0** (strictly isolated from GPL-3.0 OpenEMS/CSXCAD via
 ```bash
 cargo run --release -p gpuems-app
 ```
-- **Left pane**: Sandboxed Luau script editor (`Ctrl+Enter` to compile & run, `Ctrl+S` to save).
-- **Right top**: Hardware-accelerated `wgpu` live 2D field slice viewport (scroll to zoom, drag to pan, switch `XY`/`XZ`/`YZ`, `|E|`/`Ex`/`Ey`/`Ez`/`|H|`, Amber/Diverging/Viridis colormaps, linear/dB scale, geometry & grid overlays).
-- **Right bottom**: Simulation console (Luau `print()`, diagnostics, GPU throughput, OpenEMS logs).
+Use the top-bar mode switch **`[SCHEMATIC MODE | 3D EM MODE]`**:
+- **3D EM Mode**:
+  - **Left pane**: Sandboxed Luau script editor (`Ctrl+Enter` to compile & run, `Ctrl+S` to save), built-in presets (2.4 GHz dipole, PEC cavity, 5.8 GHz 1-to-16 feed array).
+  - **Right top**:
+    - **`2D SLICE`**: Hardware-accelerated `wgpu` live field slice with physical graded-mesh coordinate lookup, cursor-centered zoom, drag pan, `XY`/`XZ`/`YZ`, `|E|`/`Ex`/`Ey`/`Ez`/`|H|`, colormaps, linear/dB, geometry & grid overlays.
+    - **`3D VIEW`**: Depth-buffered `wgpu` 3D orbit viewport with solid/wireframe geometry meshes, live movable `XY`/`XZ`/`YZ` field cut planes, and 3D far-field directivity balloon overlay.
+    - **`S-PARAMS`**: Live broadband $S_{ij}$ dB magnitude plot & Smith chart computed from true port $V(t)$ and Ampère-loop $I(t)$ waves, sequential multi-port `SWEEP PORTS`, and **Touchstone `.sNp` export** (`.s1p`–`.s17p`).
+    - **`FAR-FIELD`**: On-GPU Huygens surface DFT + exact NF2FF far-field solver with 2D E-plane / H-plane polar radiation patterns, peak directivity (dBi), and total radiated power.
+  - **Right bottom**: Simulation console (Luau `print()`, diagnostics, GPU throughput, OpenEMS logs).
+- **Schematic Mode (Qucs-Style RF Workbench)**:
+  - Interactive microstrip + lumped schematic editor (`MSUB`, `MLIN`, `MTEE`, `MCROSS`, `MBEND`, `MMBEND`, `MSTEP`, `MCOUPLED`, `MGAP`, `MVIA`, `MOPEN`, `R`, `L`, `C`, `Pac`, `GND`, `Wire`) + LineCalc microstrip synthesizer.
+  - **Live `<2 ms` Fast Preview**: Instant Hammerstad–Jensen / Kirschning–Jansen analytical MNA S-parameter & Smith chart sweep + 2D copper footprint preview as you drag sliders or edit dimensions.
+  - **1-Click `COMPILE TO 3D EM →`**: Generates clean parametric Luau geometry + graded FDTD mesh + lumped ports and loads it directly into **3D EM Mode** for full-wave GPU verification (or exports fast `.sNp` Touchstone directly).
 
 ### Run the Release GPU Throughput Benchmark
 ```bash
@@ -46,9 +56,10 @@ GPUEMS/
 └── crates/
     ├── gpuems-core/        # Grid3D (32-aligned SoA), packed u32 material LUT voxelizer, CPML, JSON project schema
     ├── gpuems-lua/         # mlua (Luau) sandboxed runtime, ems.* scene API, starter presets
-    ├── gpuems-gpu/         # SolverBackend trait, Rayon CPU ref, portable CubeCL kernels (CUDA / WGPU / HIP)
-    ├── gpuems-openems/     # CSX XML exporter, VTK .vtr field dump, Touchstone .s1p, external openEMS CLI runner
-    └── gpuems-app/         # wgpu + egui desktop app (#212121 / #ffab40 / 0px corners / IBM Plex Mono)
+    ├── gpuems-gpu/         # SolverBackend trait, Rayon CPU ref, CubeCL kernels (CUDA/WGPU/HIP), V/I ports, GPU Huygens NF2FF
+    ├── gpuems-openems/     # CSX XML exporter, VTK .vtr field dump, multi-port Touchstone .sNp, external openEMS CLI runner
+    ├── gpuems-qucs/        # Clean-room RF schematic model, <2 ms analytical MNA S-param solver, LineCalc, Luau codegen
+    └── gpuems-app/         # wgpu + egui desktop app (2D/3D viewport, S-params, Far-Field, Schematic Mode; #212121/#ffab40/0px)
 ```
 
 ### Why It's Fast
