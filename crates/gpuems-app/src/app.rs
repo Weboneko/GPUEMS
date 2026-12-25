@@ -11,6 +11,7 @@ use gpuems_qucs::Schematic;
 
 use crate::console::{ConsolePanel, LogLevel};
 use crate::editor::LuauEditor;
+use crate::evo_ui::{EvoAction, EvoWorkspace};
 use crate::plots::{SParamPlotView, farfield_polar_ui};
 use crate::preview_worker::PreviewWorker;
 use crate::projects_ui::{ProjectHubAction, ProjectsHub};
@@ -26,6 +27,7 @@ enum AppMode {
     Projects,
     Schematic,
     Em3D,
+    Evolve,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +52,7 @@ pub struct GpuemsApp {
     preview_tab: PreviewTab,
 
     schematic_ws: SchematicWorkspace,
+    evo_ws: EvoWorkspace,
     editor: LuauEditor,
     viewport: FieldViewport,
     viewport3d: Viewport3D,
@@ -97,6 +100,7 @@ impl GpuemsApp {
 
         let worker = SolverWorker::spawn(cc.egui_ctx.clone());
         let preview_worker = PreviewWorker::spawn(Some(cc.egui_ctx.clone()));
+        let evo_ws = EvoWorkspace::new(cc.egui_ctx.clone());
         let project = ProjectFile::new("Untitled Project", "scene.luau");
 
         let mut app = Self {
@@ -111,6 +115,7 @@ impl GpuemsApp {
             running: false,
             preview_tab: PreviewTab::Slice2D,
             schematic_ws: SchematicWorkspace::default(),
+            evo_ws,
             editor: LuauEditor::new(BLANK_LUAU_SCRIPT.to_owned(), "scene.luau"),
             viewport: FieldViewport::default(),
             viewport3d: Viewport3D::default(),
@@ -525,7 +530,7 @@ impl GpuemsApp {
                     self.schematic_ws.schematic.substrate.h_mm,
                 ))
             }
-            AppMode::Em3D | AppMode::Projects => {
+            AppMode::Em3D | AppMode::Projects | AppMode::Evolve => {
                 let Some(scene) = self.active_scene.as_ref() else {
                     self.console.push(
                         LogLevel::Warn,
@@ -549,6 +554,10 @@ impl GpuemsApp {
         let Some(data) = self.active_pcb_export_data() else {
             return;
         };
+        self.export_kicad_pcb_data(&data);
+    }
+
+    fn export_kicad_pcb_data(&mut self, data: &PcbExportData) {
         let default_name = format!(
             "{}.kicad_pcb",
             data.name
@@ -565,7 +574,7 @@ impl GpuemsApp {
             .add_filter("KiCad PCB", &["kicad_pcb"])
             .save_file()
         {
-            match export_kicad_pcb(&data, &path) {
+            match export_kicad_pcb(data, &path) {
                 Ok(()) => self.console.push(
                     LogLevel::Info,
                     format!(
@@ -587,11 +596,15 @@ impl GpuemsApp {
         let Some(data) = self.active_pcb_export_data() else {
             return;
         };
+        self.export_gerber_data(&data);
+    }
+
+    fn export_gerber_data(&mut self, data: &PcbExportData) {
         if let Some(dir) = rfd::FileDialog::new()
             .set_title("Select Output Folder for RS-274X Gerber + Excellon Package")
             .pick_folder()
         {
-            match export_gerber_package(&data, &dir) {
+            match export_gerber_package(data, &dir) {
                 Ok(files) => self.console.push(
                     LogLevel::Info,
                     format!(
@@ -820,6 +833,12 @@ impl GpuemsApp {
                                 ui.close();
                             }
                         }
+                        AppMode::Evolve => {
+                            if ui.button("Scan Active Luau ems.param()").clicked() {
+                                self.evo_ws.sync_from_luau(&self.editor.source, true);
+                                ui.close();
+                            }
+                        }
                     });
 
                     let mut backend_changed = false;
@@ -947,6 +966,10 @@ impl GpuemsApp {
                     if accent_button(ui, "3D EM", self.mode == AppMode::Em3D).clicked() {
                         self.mode = AppMode::Em3D;
                     }
+                    if accent_button(ui, "EVOLVE", self.mode == AppMode::Evolve).clicked() {
+                        self.mode = AppMode::Evolve;
+                        self.evo_ws.sync_from_luau(&self.editor.source, false);
+                    }
 
                     // Right-aligned compact transport only (telemetry lives in bottom status bar!)
                     ui.with_layout(
@@ -985,6 +1008,32 @@ impl GpuemsApp {
                                 if accent_button(ui, "+ NEW PROJECT", false).clicked() {
                                     self.projects_hub.open_new_project_form(
                                         self.workspace.workspace_dirs.first().cloned(),
+                                    );
+                                }
+                            }
+                            AppMode::Evolve => {
+                                if self.evo_ws.running {
+                                    if accent_button(ui, "STOP", false).clicked() {
+                                        self.evo_ws.stop_run();
+                                    }
+                                    let lbl = if self.evo_ws.paused {
+                                        "RESUME"
+                                    } else {
+                                        "PAUSE"
+                                    };
+                                    if accent_button(ui, lbl, self.evo_ws.paused).clicked() {
+                                        self.evo_ws.toggle_pause();
+                                    }
+                                } else if accent_button(ui, "START EVO", true).clicked() {
+                                    let proj_dir = self
+                                        .project_path
+                                        .as_deref()
+                                        .and_then(Path::parent)
+                                        .map(Path::to_path_buf);
+                                    self.evo_ws.start_run(
+                                        self.backend,
+                                        &self.editor.source,
+                                        proj_dir,
                                     );
                                 }
                             }
@@ -1075,6 +1124,13 @@ impl GpuemsApp {
                                     .small(),
                                 );
                             }
+                            AppMode::Evolve => {
+                                ui.label(
+                                    RichText::new(self.evo_ws.status_summary())
+                                        .color(if self.evo_ws.running { OK } else { TEXT_MUTED })
+                                        .small(),
+                                );
+                            }
                         },
                     );
                 });
@@ -1086,6 +1142,7 @@ impl eframe::App for GpuemsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_worker_events();
         self.drain_preview_events();
+        self.evo_ws.drain_events();
         self.sync_live_telemetry();
 
         // Global shortcuts (most-specific Shift combos checked first)
@@ -1176,6 +1233,28 @@ impl eframe::App for GpuemsApp {
             AppMode::Schematic => {
                 let act = self.schematic_ws.ui(ui);
                 self.handle_schematic_action(act);
+            }
+            AppMode::Evolve => {
+                let proj_dir = self
+                    .project_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf);
+                let act = self
+                    .evo_ws
+                    .ui(ui, self.backend, &self.editor.source, proj_dir);
+                match act {
+                    EvoAction::None => {}
+                    EvoAction::ApplyTo3dEm { luau_source, name } => {
+                        self.editor.set_source(luau_source, format!("{name}.luau"));
+                        self.editor.dirty = true;
+                        self.mode = AppMode::Em3D;
+                        self.preview_tab = PreviewTab::View3D;
+                        self.compile_and_load(false);
+                    }
+                    EvoAction::ExportKicad(pcb) => self.export_kicad_pcb_data(&pcb),
+                    EvoAction::ExportGerber(pcb) => self.export_gerber_data(&pcb),
+                }
             }
             AppMode::Em3D => {
                 // Left Pane: Luau Script Editor

@@ -2047,6 +2047,7 @@ dependencies = [
  "bytemuck",
  "eframe",
  "gpuems-core",
+ "gpuems-evo",
  "gpuems-gpu",
  "gpuems-lua",
  "gpuems-openems",

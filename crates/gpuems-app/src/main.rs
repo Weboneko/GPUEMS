@@ -3,6 +3,8 @@
 mod app;
 mod console;
 mod editor;
+mod evo_ui;
+mod evo_worker;
 mod part_preview;
 mod plots;
 mod preview_worker;
