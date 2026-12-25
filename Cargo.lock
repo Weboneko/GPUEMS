@@ -2066,6 +2066,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpuems-evo"
+version = "0.1.0"
+dependencies = [
+ "gpuems-core",
+ "gpuems-gpu",
+ "gpuems-lua",
+ "gpuems-openems",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "gpuems-gpu"
 version = "0.1.0"
 dependencies = [
@@ -2083,6 +2096,7 @@ version = "0.1.0"
 dependencies = [
  "gpuems-core",
  "mlua",
+ "serde",
  "thiserror 2.0.24",
 ]
 
