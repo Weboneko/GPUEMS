@@ -13,7 +13,7 @@ Licensed under **Apache-2.0** (strictly isolated from GPL-3.0 OpenEMS/CSXCAD via
 cargo run --release -p gpuems-app
 ```
 Use the top-bar mode switch **`[ PROJECTS | SCHEMATIC | 3D EM ]`** (with compact `PROJECT`, `EDIT`, `SOLVER`, `EXPORT` dropdown menus and a dedicated bottom status bar):
-- **`PROJECTS` Hub**: Workspace folder scanner (`*.gpuems.json`), recent projects, `+ NEW PROJECT`, project duplication, multi-variant script switching, and project-local `parts/*.part.json` discovery (includes `examples/dipole/` and `examples/manager_tree_5g8/`).
+- **`PROJECTS` Hub**: Workspace folder scanner (`*.gpuems.json`), recent projects, `+ NEW PROJECT`, project duplication, multi-variant script switching, and project-local `parts/*.part.json` discovery (includes `examples/dipole/`, `examples/manager_tree_5g8/`, and `examples/patch_array_4x4_5g8/`).
 - **`3D EM` Mode**:
   - **Left pane**: Sandboxed Luau script editor (`Ctrl+Enter` compile & run, `Ctrl+S` save, `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` undo/redo, variant switcher when a project defines variants).
   - **Right top**:
@@ -23,9 +23,9 @@ Use the top-bar mode switch **`[ PROJECTS | SCHEMATIC | 3D EM ]`** (with compact
     - **`FAR-FIELD`**: On-GPU Huygens surface DFT + exact NF2FF far-field solver with 2D E-plane / H-plane polar radiation patterns, peak directivity (dBi), and total radiated power.
   - **Right bottom**: Simulation console (Luau `print()`, diagnostics, GPU throughput, OpenEMS logs).
 - **`SCHEMATIC` Mode (Qucs-Style RF Workbench)**:
-  - Categorized visual vector preview palette (`ANTENNA`: `MPATCH`, `MDIPOLE`, `MSTUB`; `MICROSTRIP`: `MLIN`, `MTEE`, `MCROSS`, `MBEND`, `MMBEND`, `MSTEP`, `MCOUPLED`, `MGAP`, `MVIA`, `MOPEN`; `LUMPED`: `Pac`, `GND`, `R`, `L`, `C`; `JSON`: custom `*.part.json` project parts) + LineCalc microstrip synthesizer + `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` undo/redo with drag coalescing.
+  - Drag-to-place categorized visual vector preview palette (`ANTENNA`: `MPATCH`, `MDIPOLE`, `MSTUB`; `MICROSTRIP`: `MLIN`, `MTEE`, `MCROSS`, `MBEND`, `MMBEND`, `MSTEP`, `MCOUPLED`, `MGAP`, `MVIA`, `MOPEN`; `LUMPED`: `Pac`, `GND`, `R`, `L`, `C`; `JSON`: custom `*.part.json` project parts) with live grid-snapped ghost previews (`R` rotates mid-drag) + LineCalc microstrip synthesizer + `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` undo/redo with drag coalescing.
   - **Live `<2 ms` Fast Preview**: Instant Hammerstad–Jensen / Kirschning–Jansen analytical MNA S-parameter & Smith chart sweep + 2D copper footprint preview as you drag sliders or edit dimensions.
-  - **1-Click `COMPILE -> 3D EM`**: Generates clean parametric Luau geometry + graded FDTD mesh + lumped ports and loads it directly into **`3D EM`** mode for full-wave GPU verification (or exports fast `.sNp` Touchstone directly).
+  - **1-Click `COMPILE -> 3D EM` & PCB CAM Export**: Generates clean parametric Luau geometry + graded FDTD mesh + lumped ports for full-wave GPU verification, and exports manufacturing-ready **RS-274X Gerber + Excellon drill** packages or **KiCad `.kicad_pcb`** files (plus Touchstone `.sNp`) from either Schematic Mode or 3D EM planar scenes.
 
 ### Run the Release GPU Throughput Benchmark
 ```bash
@@ -58,7 +58,7 @@ GPUEMS/
     ├── gpuems-core/        # Grid3D (32-aligned SoA), packed u32 material LUT voxelizer, CPML, JSON project schema
     ├── gpuems-lua/         # mlua (Luau) sandboxed runtime, ems.* scene API, starter presets
     ├── gpuems-gpu/         # SolverBackend trait, Rayon CPU ref, CubeCL kernels (CUDA/WGPU/HIP), V/I ports, GPU Huygens NF2FF
-    ├── gpuems-openems/     # CSX XML exporter, VTK .vtr field dump, multi-port Touchstone .sNp, external openEMS CLI runner
+    ├── gpuems-openems/     # CSX XML, VTK .vtr, Touchstone .sNp, RS-274X Gerber/Excellon & KiCad .kicad_pcb export, openEMS CLI runner
     ├── gpuems-qucs/        # Clean-room RF schematic model, <2 ms analytical MNA S-param solver, LineCalc, Luau codegen
     └── gpuems-app/         # wgpu + egui desktop app (2D/3D viewport, S-params, Far-Field, Schematic Mode; #212121/#ffab40/0px)
 ```
