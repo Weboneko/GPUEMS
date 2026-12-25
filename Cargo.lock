@@ -2092,6 +2092,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpuems-qucs"
+version = "0.1.0"
+dependencies = [
+ "gpuems-core",
+ "gpuems-lua",
+ "gpuems-openems",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "guillotiere"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
