@@ -6,10 +6,10 @@ local EPS_R: number = 3.0
 local TAN_D: number = 0.0018
 local H: number = 0.76
 
-local PATCH_W: number = ems.param("PATCH_W", 16.5, { min = 13.0, max = 20.0, unit = "mm" })
-local PATCH_L: number = ems.param("PATCH_L", 13.62, { min = 11.5, max = 16.0, unit = "mm" })
-local INSET: number   = ems.param("INSET", 4.55, { min = 1.5, max = 6.0, unit = "mm" })
-local GAP: number     = ems.param("GAP", 0.5, { min = 0.25, max = 1.5, unit = "mm" })
+local PATCH_W: number = 16.5
+local PATCH_L: number = 13.62
+local INSET: number   = 4.55
+local GAP: number     = 0.5
 local FEED_W: number = 0.51
 local FEED_L: number = 6.00
 

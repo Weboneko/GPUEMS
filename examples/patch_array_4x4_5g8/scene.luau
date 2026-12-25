@@ -19,11 +19,11 @@ local H_MM: number = 0.76
 local OVERLAP_MM: number = 0.05
 
 -- 0.76 mm Teflon GPUEMS-optimized inset-fed patch (100 Ohm match @ 5.80 GHz, >1.5 mm riser clearance)
-local PATCH_W: number     = ems.param("PATCH_W", 16.5, { min = 13.5, max = 18.0, unit = "mm" })
-local PATCH_L: number     = ems.param("PATCH_L", 13.44, { min = 11.5, max = 15.5, unit = "mm" })
-local PATCH_INSET: number = ems.param("PATCH_INSET", 4.25, { min = 1.5, max = 5.8, unit = "mm" })
+local PATCH_W: number     = 16.5
+local PATCH_L: number     = 13.44
+local PATCH_INSET: number = 4.25
 local INSET_GAP: number   = 0.50      -- slot gap on each side of 100 Ohm feed neck [mm]
-local DROP_STUB: number   = ems.param("DROP_STUB", 3.4, { min = 2.8, max = 4.2, unit = "mm" })
+local DROP_STUB: number   = 3.4
 
 -- Board & 4x4 array lattice (25.844177 mm = 0.5 lambda0 spacing at 5.8 GHz)
 local BOARD = {
@@ -49,9 +49,9 @@ local Q91  = 8.596
 local Q112 = 8.820
 
 local SPINE_Y = 5.25
-local SPINE_TRIM = ems.param("SPINE_TRIM", -2.0, { min = -3.0, max = 0.5, unit = "mm" })
+local SPINE_TRIM = -2.0
 local TRUNK_X = 25.844177413793103
-local TRUNK_DELAY = ems.param("TRUNK_DELAY", 21.4, { min = 17.5, max = 24.5, unit = "mm" })
+local TRUNK_DELAY = 21.4
 local RISER_OFFSET = 2.85
 local TOP_Y = 0.5 * (PAD_ROWS[3] + PAD_ROWS[4])
 local BOTTOM_Y = 0.5 * (PAD_ROWS[1] + PAD_ROWS[2])

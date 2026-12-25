@@ -11,7 +11,6 @@ use gpuems_qucs::Schematic;
 
 use crate::console::{ConsolePanel, LogLevel};
 use crate::editor::LuauEditor;
-use crate::opt_ui::{OptimizeAction, OptimizeWorkspace};
 use crate::plots::{SParamPlotView, farfield_polar_ui};
 use crate::preview_worker::PreviewWorker;
 use crate::projects_ui::{ProjectHubAction, ProjectsHub};
@@ -27,7 +26,6 @@ enum AppMode {
     Projects,
     Schematic,
     Em3D,
-    Optimize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +50,6 @@ pub struct GpuemsApp {
     preview_tab: PreviewTab,
 
     schematic_ws: SchematicWorkspace,
-    opt_ws: OptimizeWorkspace,
     editor: LuauEditor,
     viewport: FieldViewport,
     viewport3d: Viewport3D,
@@ -100,7 +97,6 @@ impl GpuemsApp {
 
         let worker = SolverWorker::spawn(cc.egui_ctx.clone());
         let preview_worker = PreviewWorker::spawn(Some(cc.egui_ctx.clone()));
-        let opt_ws = OptimizeWorkspace::new(cc.egui_ctx.clone());
         let project = ProjectFile::new("Untitled Project", "scene.luau");
 
         let mut app = Self {
@@ -115,7 +111,6 @@ impl GpuemsApp {
             running: false,
             preview_tab: PreviewTab::Slice2D,
             schematic_ws: SchematicWorkspace::default(),
-            opt_ws,
             editor: LuauEditor::new(BLANK_LUAU_SCRIPT.to_owned(), "scene.luau"),
             viewport: FieldViewport::default(),
             viewport3d: Viewport3D::default(),
@@ -530,7 +525,7 @@ impl GpuemsApp {
                     self.schematic_ws.schematic.substrate.h_mm,
                 ))
             }
-            AppMode::Em3D | AppMode::Projects | AppMode::Optimize => {
+            AppMode::Em3D | AppMode::Projects => {
                 let Some(scene) = self.active_scene.as_ref() else {
                     self.console.push(
                         LogLevel::Warn,
@@ -833,12 +828,6 @@ impl GpuemsApp {
                                 ui.close();
                             }
                         }
-                        AppMode::Optimize => {
-                            if ui.button("Scan Active Luau ems.param()").clicked() {
-                                self.opt_ws.sync_from_luau(&self.editor.source, true);
-                                ui.close();
-                            }
-                        }
                     });
 
                     let mut backend_changed = false;
@@ -966,10 +955,6 @@ impl GpuemsApp {
                     if accent_button(ui, "3D EM", self.mode == AppMode::Em3D).clicked() {
                         self.mode = AppMode::Em3D;
                     }
-                    if accent_button(ui, "OPTIMIZE", self.mode == AppMode::Optimize).clicked() {
-                        self.mode = AppMode::Optimize;
-                        self.opt_ws.sync_from_luau(&self.editor.source, false);
-                    }
 
                     // Right-aligned compact transport only (telemetry lives in bottom status bar!)
                     ui.with_layout(
@@ -1008,32 +993,6 @@ impl GpuemsApp {
                                 if accent_button(ui, "+ NEW PROJECT", false).clicked() {
                                     self.projects_hub.open_new_project_form(
                                         self.workspace.workspace_dirs.first().cloned(),
-                                    );
-                                }
-                            }
-                            AppMode::Optimize => {
-                                if self.opt_ws.running {
-                                    if accent_button(ui, "STOP", false).clicked() {
-                                        self.opt_ws.stop_run();
-                                    }
-                                    let lbl = if self.opt_ws.paused {
-                                        "RESUME"
-                                    } else {
-                                        "PAUSE"
-                                    };
-                                    if accent_button(ui, lbl, self.opt_ws.paused).clicked() {
-                                        self.opt_ws.toggle_pause();
-                                    }
-                                } else if accent_button(ui, "START OPT", true).clicked() {
-                                    let proj_dir = self
-                                        .project_path
-                                        .as_deref()
-                                        .and_then(Path::parent)
-                                        .map(Path::to_path_buf);
-                                    self.opt_ws.start_active_run(
-                                        self.backend,
-                                        &self.editor.source,
-                                        proj_dir,
                                     );
                                 }
                             }
@@ -1124,13 +1083,6 @@ impl GpuemsApp {
                                     .small(),
                                 );
                             }
-                            AppMode::Optimize => {
-                                ui.label(
-                                    RichText::new(self.opt_ws.status_summary())
-                                        .color(if self.opt_ws.running { OK } else { TEXT_MUTED })
-                                        .small(),
-                                );
-                            }
                         },
                     );
                 });
@@ -1142,7 +1094,6 @@ impl eframe::App for GpuemsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_worker_events();
         self.drain_preview_events();
-        self.opt_ws.drain_events();
         self.sync_live_telemetry();
 
         // Global shortcuts (most-specific Shift combos checked first)
@@ -1233,28 +1184,6 @@ impl eframe::App for GpuemsApp {
             AppMode::Schematic => {
                 let act = self.schematic_ws.ui(ui);
                 self.handle_schematic_action(act);
-            }
-            AppMode::Optimize => {
-                let proj_dir = self
-                    .project_path
-                    .as_deref()
-                    .and_then(Path::parent)
-                    .map(Path::to_path_buf);
-                let act = self
-                    .opt_ws
-                    .ui(ui, self.backend, &self.editor.source, proj_dir);
-                match act {
-                    OptimizeAction::None => {}
-                    OptimizeAction::ApplyTo3dEm { luau_source, name } => {
-                        self.editor.set_source(luau_source, format!("{name}.luau"));
-                        self.editor.dirty = true;
-                        self.mode = AppMode::Em3D;
-                        self.preview_tab = PreviewTab::View3D;
-                        self.compile_and_load(false);
-                    }
-                    OptimizeAction::ExportKicad(pcb) => self.export_kicad_pcb_data(&pcb),
-                    OptimizeAction::ExportGerber(pcb) => self.export_gerber_data(&pcb),
-                }
             }
             AppMode::Em3D => {
                 // Left Pane: Luau Script Editor

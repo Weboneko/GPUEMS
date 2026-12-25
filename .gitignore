@@ -23,8 +23,6 @@
 *.s4p
 sim_out/
 tmp/
-opt_checkpoint.json
-*.opt.json
 
 # IDE & Editors
 .vscode/

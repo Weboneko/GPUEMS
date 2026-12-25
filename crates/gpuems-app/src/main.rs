@@ -3,8 +3,6 @@
 mod app;
 mod console;
 mod editor;
-mod opt_ui;
-mod opt_worker;
 mod part_preview;
 mod plots;
 mod preview_worker;
