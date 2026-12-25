@@ -12,7 +12,7 @@ Licensed under **Apache-2.0** (strictly isolated from GPL-3.0 OpenEMS/CSXCAD via
 ```bash
 cargo run --release -p gpuems-app
 ```
-Use the top-bar mode switch **`[ PROJECTS | SCHEMATIC | 3D EM | EVOLVE ]`** (with compact `PROJECT`, `EDIT`, `SOLVER`, `EXPORT` dropdown menus and a dedicated bottom status bar):
+Use the top-bar mode switch **`[ PROJECTS | SCHEMATIC | 3D EM | SYNTHESIS ]`** (with compact `PROJECT`, `EDIT`, `SOLVER`, `EXPORT` dropdown menus and a dedicated bottom status bar):
 - **`PROJECTS` Hub**: Workspace folder scanner (`*.gpuems.json`), recent projects, `+ NEW PROJECT`, project duplication, multi-variant script switching, and project-local `parts/*.part.json` discovery (includes `examples/dipole/`, `examples/manager_tree_5g8/`, and `examples/patch_array_4x4_5g8/`).
 - **`3D EM` Mode**:
   - **Left pane**: Sandboxed Luau script editor (`Ctrl+Enter` compile & run, `Ctrl+S` save, `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` undo/redo, variant switcher when a project defines variants).
@@ -26,9 +26,10 @@ Use the top-bar mode switch **`[ PROJECTS | SCHEMATIC | 3D EM | EVOLVE ]`** (wit
   - Drag-to-place categorized visual vector preview palette (`ANTENNA`: `MPATCH`, `MDIPOLE`, `MSTUB`; `MICROSTRIP`: `MLIN`, `MTEE`, `MCROSS`, `MBEND`, `MMBEND`, `MSTEP`, `MCOUPLED`, `MGAP`, `MVIA`, `MOPEN`; `LUMPED`: `Pac`, `GND`, `R`, `L`, `C`; `JSON`: custom `*.part.json` project parts) with live grid-snapped ghost previews (`R` rotates mid-drag) + LineCalc microstrip synthesizer + `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` undo/redo with drag coalescing.
   - **Live `<2 ms` Fast Preview**: Instant Hammerstad–Jensen / Kirschning–Jansen analytical MNA S-parameter & Smith chart sweep + 2D copper footprint preview as you drag sliders or edit dimensions.
   - **1-Click `COMPILE -> 3D EM` & PCB CAM Export**: Generates clean parametric Luau geometry + graded FDTD mesh + lumped ports for full-wave GPU verification, and exports manufacturing-ready **RS-274X Gerber + Excellon drill** packages or **KiCad `.kicad_pcb`** files (plus Touchstone `.sNp`) from either Schematic Mode or 3D EM planar scenes.
-- **`EVOLVE` Mode (GPU Evolutionary Antenna Optimizer & Auto-Builder)**:
-  - **Parametric Luau Optimizer**: Declare tunable variables with `ems.param("PATCH_L", 13.44, { min = 11.5, max = 15.5, unit = "mm" })` and optimize any antenna using **Differential Evolution (`DE/current-to-best/1`)** or **Diagonal CMA-ES** with 1-click source patching.
-  - **Pixel Auto-Builder**: Synthesizes manufacturable 2D planar copper antennas from scratch with rectangular block crossover, BFS connectivity & checkerboard DRC repair, multi-band $S_{11}$ + directivity + SLL/F-B scoring, coarse-to-fine GPU screening, resumable `evo_checkpoint.json`, and 1-click export to Luau, Gerber, and KiCad.
+- **`SYNTHESIS` Mode (In-House ML Antenna Loopback + Parametric Luau Tuning)**:
+  - **ML Loopback (Planar `32×32` Synthesis)**: Pure-Rust neural engine (`gpuems-ml`, strictly capped `<= 2 GB` RAM) featuring dimensionless scale-invariant physics normalization (~0.4–77 GHz across arbitrary PCB substrates), a 4-member CoordConv + FiLM Forward Surrogate Ensemble, and a Conditional Tandem Inverse Generator with differentiable UCB refinement. Supports `<50 ms` **1-Shot Instant** generation from a generalized `.gpuml` blob, closed-loop GPU FDTD **Test-Time Online Adaptation**, probability heatmap inspection, and 1-click export to Luau, RS-274X Gerber, and KiCad `.kicad_pcb`.
+  - **Offline Pre-Trainer CLI (`gpuems-train`)**: Generate generalized GPU FDTD `.gpuds` datasets and train finished `.gpuml` (`fp16`) generalized model blobs (`cargo run --release -p gpuems-ml --bin gpuems-train -- --help`).
+  - **Parametric Luau Optimizer**: Declare tunable variables with `ems.param("PATCH_L", 13.44, { min = 11.5, max = 15.5, unit = "mm" })` and optimize any existing Luau antenna script using **Differential Evolution (`DE/current-to-best/1`)** or **Diagonal CMA-ES** with 1-click source patching.
 
 ### Run the Release GPU Throughput Benchmark
 ```bash
@@ -63,8 +64,9 @@ GPUEMS/
     ├── gpuems-gpu/         # SolverBackend trait, Rayon CPU ref, CubeCL kernels (CUDA/WGPU/HIP), V/I ports, GPU Huygens NF2FF
     ├── gpuems-openems/     # CSX XML, VTK .vtr, Touchstone .sNp, RS-274X Gerber/Excellon & KiCad .kicad_pcb export, openEMS CLI runner
     ├── gpuems-qucs/        # Clean-room RF schematic model, <2 ms analytical MNA S-param solver, LineCalc, Luau codegen
-    ├── gpuems-evo/         # Evolutionary antenna optimizer (DE/CMA-ES, manufacturable 2D pixel GA + DRC repair, checkpoints)
-    └── gpuems-app/         # wgpu + egui desktop app (2D/3D viewport, S-params, Far-Field, Schematic, Evolve; #212121/#ffab40/0px)
+    ├── gpuems-evo/         # Parametric Luau optimizer (DE/CMA-ES on ems.param) & shared coarse-to-fine FDTD evaluator/fitness
+    ├── gpuems-ml/          # Pure-Rust in-house ML engine: 4x CoordConv+FiLM Surrogate, Tandem Generator, .gpuml blob, FDTD loopback & gpuems-train CLI
+    └── gpuems-app/         # wgpu + egui desktop app (2D/3D viewport, S-params, Far-Field, Schematic, Synthesis; #212121/#ffab40/0px)
 ```
 
 ### Why It's Fast
