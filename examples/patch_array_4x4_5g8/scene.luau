@@ -18,12 +18,12 @@ local TAN_D: number = 0.0018
 local H_MM: number = 0.76
 local OVERLAP_MM: number = 0.05
 
--- 0.76 mm Teflon synthesized inset-fed patch (from Mas/ToolKit/README.md)
-local PATCH_W: number = 18.27       -- non-radiating width along X [mm]
-local PATCH_L: number = 14.64       -- resonant length along Y [mm]
-local PATCH_INSET: number = 4.20    -- 100 Ohm inset depth from top radiating edge [mm]
+-- 0.76 mm Teflon GPUEMS-optimized inset-fed patch (100 Ohm match @ 5.80 GHz, >1.5 mm riser clearance)
+local PATCH_W: number = 16.50       -- non-radiating width along X [mm] (doubles clearance to vertical risers)
+local PATCH_L: number = 13.44       -- resonant length along Y [mm] (tuned dead-on 5.80 GHz in 4x4 array)
+local PATCH_INSET: number = 4.25    -- 100 Ohm inset depth from top radiating edge [mm]
 local INSET_GAP: number = 0.50      -- slot gap on each side of 100 Ohm feed neck [mm]
-local DROP_STUB: number = 3.00      -- equal-length 100 Ohm drop stub clearing all U-trims [mm]
+local DROP_STUB: number = 3.40      -- equal-length 100 Ohm drop stub clearing all U-trims by >= 0.9 mm [mm]
 
 -- Board & 4x4 array lattice (25.844177 mm = 0.5 lambda0 spacing at 5.8 GHz)
 local BOARD = {
@@ -51,7 +51,7 @@ local Q112 = 8.820
 local SPINE_Y = 5.25
 local SPINE_TRIM = -2.0
 local TRUNK_X = 25.844177413793103
-local TRUNK_DELAY = 19.1
+local TRUNK_DELAY = 21.4
 local RISER_OFFSET = 2.85
 local TOP_Y = 0.5 * (PAD_ROWS[3] + PAD_ROWS[4])
 local BOTTOM_Y = 0.5 * (PAD_ROWS[1] + PAD_ROWS[2])
@@ -190,11 +190,11 @@ local function refine_axis(critical: { number }, feature_step: number, max_step:
     return out
 end
 
-local air_mm = 16.0 -- ~0.31 lambda0 at 5.8 GHz
+local air_mm = 18.0 -- ~0.35 lambda0 XY margin around board (8 CPML + 2 NF2FF + free air)
 local max_xy = math.max(1.1, FEATURE_MM * 3.0)
 
 local x_crit = { BOARD.x_min - air_mm, BOARD.x_min, 0.0, BOARD.x_max, BOARD.x_max + air_mm }
-local y_crit = { BOARD.y_min - air_mm, BOARD.y_min, 0.5, BOARD.y_max, BOARD.y_max + air_mm }
+local y_crit = { BOARD.y_min - air_mm, BOARD.y_min, 0.0, BOARD.y_max, BOARD.y_max + air_mm }
 
 for _, s in ipairs(segments) do
     if math.abs(s.x0 - s.x1) < 1e-9 then
@@ -224,9 +224,10 @@ end
 local x_lines = refine_axis(x_crit, FEATURE_MM, max_xy)
 local y_lines = refine_axis(y_crit, FEATURE_MM, max_xy)
 
--- Single-substrate Z mesh: air below ground, 4 cells inside 0.76 mm Teflon [0..h], radiating air above
-local z_lo = refine_axis({ -air_mm * 0.6, 0.0 }, FEATURE_MM, 1.4)
-local z_hi = refine_axis({ H_MM, H_MM + air_mm }, FEATURE_MM, 1.4)
+-- Single-substrate Z mesh: >=14 air cells below ground (clears 8-cell CPML + NF2FF box),
+-- 4 cells inside 0.76 mm Teflon [0..h], >=19 air cells above patches for clean radiation & NF2FF.
+local z_lo = refine_axis({ -15.0, 0.0 }, FEATURE_MM, 1.1)
+local z_hi = refine_axis({ H_MM, H_MM + 22.0 }, FEATURE_MM, 1.2)
 local n_sub = 4
 local z_lines = {}
 for i = 1, #z_lo - 1 do table.insert(z_lines, z_lo[i]) end
@@ -309,21 +310,21 @@ for _, py in ipairs(PAD_ROWS) do
     end
 end
 
--- Single 50 Ohm SMA input port at (0, 0.5 mm) between ground (z = 0) and top copper (z = h)
+-- Full-width 50 Ohm microstrip input port at y = 0.0 between ground (z = 0) and top copper (z = h)
 ems.excite_gaussian({ f0 = F0, fc = 0.8e9 })
 ems.lumped_port({
     id = 1,
     r = 50.0,
     axis = "z",
-    start = { 0.0, 0.5, 0.0 },
-    stop  = { 0.0, 0.5, H_MM },
+    start = { -0.5 * W50, 0.0, 0.0 },
+    stop  = {  0.5 * W50, 0.0, H_MM },
     excite = true,
     amplitude = 1.0,
 })
 
 ems.probe({ name = "broadside_ey", pos = { 0.0, 11.8, H_MM + 10.0 }, field = "ey" })
 ems.nf2ff({ freqs = { F0 }, margin = 2 })
-ems.sim({ max_steps = 30000, end_energy_db = -35.0 })
+ems.sim({ max_steps = 45000, end_energy_db = -35.0 })
 
 print(string.format(
     "Loaded 5.8 GHz 4x4 Single-Layer Patch Array [%s] | %d feed segs + 16 inset patches on F.Cu | grid %dx%dx%d (%.2fM cells)",

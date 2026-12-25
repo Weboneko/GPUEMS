@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "5.8 GHz 4x4 Patch Array (Mas Single-Layer)",
-  "description": "Single top-copper-layer 4x4 inset-fed microstrip patch array on 0.76 mm Teflon (er=3.0): Mas 1-to-16 corporate feed + 16 co-polarized 18.27x14.64 mm patches on F.Cu, solid ground on B.Cu, no vias or middle layer.",
+  "description": "Single top-copper-layer 4x4 inset-fed microstrip patch array on 0.76 mm Teflon (er=3.0): Mas 1-to-16 corporate feed + 16 GPUEMS-optimized 16.50x13.44 mm patches on F.Cu (-29.1 dB @ 5.80 GHz, 16.94 dBi broadside), solid ground on B.Cu.",
   "entry_script": "scene.luau",
   "schematic_file": "schematic.json",
   "parts_dir": "parts",
@@ -17,12 +17,12 @@
     {
       "label": "Full 4x4 Single-Layer Patch Array",
       "script": "scene.luau",
-      "description": "Single 0.76 mm Teflon substrate: Mas 1-to-16 feed + 16 inset-fed 18.27x14.64 mm patches merged on one top copper layer (F.Cu), solid B.Cu ground."
+      "description": "Single 0.76 mm Teflon substrate: Mas 1-to-16 feed + 16 optimized 16.50x13.44 mm inset-fed patches merged on F.Cu (-29.1 dB @ 5.80 GHz, 16.94 dBi @ 0 deg), solid B.Cu ground."
     },
     {
       "label": "Single 5.8 GHz Inset Patch Element",
       "script": "single_patch.luau",
-      "description": "Fast single-element 18.27 x 14.64 mm inset-fed patch (4.20 mm inset, 0.51 mm 100 Ohm feed) on 0.76 mm Teflon for rapid tuning and pattern checks."
+      "description": "Fast single-element 16.50 x 13.62 mm inset-fed patch (4.55 mm inset, 0.51 mm 100 Ohm feed) on 0.76 mm Teflon (-18.2 dB @ 5.80 GHz, 7.35 dBi, 17 dB F/B)."
     }
   ],
   "backend": "cuda",

@@ -435,43 +435,6 @@ impl CompiledScene {
             let (iy0, iy1) = grid.range_y(port.start[1], port.stop[1]);
             let (iz0, iz1) = grid.range_z(port.start[2], port.stop[2]);
 
-            let length = match port.axis {
-                Axis::X => (grid.x[ix1] - grid.x[ix0]).abs().max(dx_p[ix0] as f64),
-                Axis::Y => (grid.y[iy1] - grid.y[iy0]).abs().max(dy_p[iy0] as f64),
-                Axis::Z => (grid.z[iz1] - grid.z[iz0]).abs().max(dz_p[iz0] as f64),
-            };
-            let area = match port.axis {
-                Axis::X => {
-                    (grid.y[iy1] - grid.y[iy0]).abs().max(dy_p[iy0] as f64)
-                        * (grid.z[iz1] - grid.z[iz0]).abs().max(dz_p[iz0] as f64)
-                }
-                Axis::Y => {
-                    (grid.x[ix1] - grid.x[ix0]).abs().max(dx_p[ix0] as f64)
-                        * (grid.z[iz1] - grid.z[iz0]).abs().max(dz_p[iz0] as f64)
-                }
-                Axis::Z => {
-                    (grid.x[ix1] - grid.x[ix0]).abs().max(dx_p[ix0] as f64)
-                        * (grid.y[iy1] - grid.y[iy0]).abs().max(dy_p[iy0] as f64)
-                }
-            };
-            // Effective lumped resistor conductivity sigma_p = L / (R * A)
-            let sigma_port = if port.resistance > 0.0 {
-                length / (port.resistance * area)
-            } else {
-                0.0
-            };
-            let (ca_p, cb_p) = electric_coeffs(1.0, sigma_port, dt);
-            let port_e_id = lut.intern_electric(ca_p, cb_p)?;
-
-            let comp = match port.axis {
-                Axis::X => FieldComponent::Ex,
-                Axis::Y => FieldComponent::Ey,
-                Axis::Z => FieldComponent::Ez,
-            };
-
-            let mut voltage_cells = Vec::new();
-            let e_scale = (port.amplitude as f64 / length) as f32;
-
             // Yee electric edges along the port axis span `lo..hi` (exclusive of top node when hi > lo)
             // so a vertical microstrip port stays strictly between ground and trace.
             let ix_end = if port.axis == Axis::X && ix1 > ix0 {
@@ -490,6 +453,67 @@ impl CompiledScene {
                 iz1
             };
 
+            let length = match port.axis {
+                Axis::X => (ix0..=ix_end).map(|i| dx_p[i] as f64).sum::<f64>(),
+                Axis::Y => (iy0..=iy_end).map(|j| dy_p[j] as f64).sum::<f64>(),
+                Axis::Z => (iz0..=iz_end).map(|k| dz_p[k] as f64).sum::<f64>(),
+            }
+            .max(1e-9);
+            let area = match port.axis {
+                Axis::X => {
+                    (iy0..=iy_end).map(|j| dy_d[j] as f64).sum::<f64>()
+                        * (iz0..=iz_end).map(|k| dz_d[k] as f64).sum::<f64>()
+                }
+                Axis::Y => {
+                    (ix0..=ix_end).map(|i| dx_d[i] as f64).sum::<f64>()
+                        * (iz0..=iz_end).map(|k| dz_d[k] as f64).sum::<f64>()
+                }
+                Axis::Z => {
+                    (ix0..=ix_end).map(|i| dx_d[i] as f64).sum::<f64>()
+                        * (iy0..=iy_end).map(|j| dy_d[j] as f64).sum::<f64>()
+                }
+            }
+            .max(1e-18);
+            let n_par = match port.axis {
+                Axis::X => (iy_end - iy0 + 1) * (iz_end - iz0 + 1),
+                Axis::Y => (ix_end - ix0 + 1) * (iz_end - iz0 + 1),
+                Axis::Z => (ix_end - ix0 + 1) * (iy_end - iy0 + 1),
+            }
+            .max(1) as f32;
+
+            // Preserve underlying substrate eps_r inside lumped port cells
+            let mid_idx = grid.idx((ix0 + ix_end) / 2, (iy0 + iy_end) / 2, (iz0 + iz_end) / 2);
+            let bg_id = match port.axis {
+                Axis::X => ex_ids[mid_idx],
+                Axis::Y => ey_ids[mid_idx],
+                Axis::Z => ez_ids[mid_idx],
+            } as usize;
+            let eps_r_bg = if bg_id >= 2 && lut.e_cb[bg_id] > 0.0 {
+                let ca_bg = lut.e_ca[bg_id] as f64;
+                let cb_bg = lut.e_cb[bg_id] as f64;
+                ((dt * 0.5 * (1.0 + ca_bg)) / (EPS0 * cb_bg)).clamp(1.0, 50.0)
+            } else {
+                1.0
+            };
+
+            // Effective lumped resistor conductivity sigma_p = L / (R * A)
+            let sigma_port = if port.resistance > 0.0 {
+                length / (port.resistance * area)
+            } else {
+                0.0
+            };
+            let (ca_p, cb_p) = electric_coeffs(eps_r_bg, sigma_port, dt);
+            let port_e_id = lut.intern_electric(ca_p, cb_p)?;
+
+            let comp = match port.axis {
+                Axis::X => FieldComponent::Ex,
+                Axis::Y => FieldComponent::Ey,
+                Axis::Z => FieldComponent::Ez,
+            };
+
+            let mut voltage_cells = Vec::new();
+            let e_scale = (port.amplitude as f64 / length) as f32;
+
             #[allow(clippy::needless_range_loop)]
             for k in iz0..=iz_end {
                 for j in iy0..=iy_end {
@@ -505,7 +529,7 @@ impl CompiledScene {
                             Axis::Y => dy_p[j],
                             Axis::Z => dz_p[k],
                         };
-                        voltage_cells.push((idx as u32, dl));
+                        voltage_cells.push((idx as u32, dl / n_par));
                         if port.excite {
                             sources.push(CompiledSourceCell {
                                 cell_idx: idx as u32,

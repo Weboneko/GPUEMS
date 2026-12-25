@@ -1,15 +1,14 @@
--- Single 5.8 GHz Inset-Fed Microstrip Patch Element on 0.76 mm Teflon (Mas Synthesis)
--- Dimensions from Mas/ToolKit/README.md:
---   Patch: 18.27 x 14.64 mm, inset 4.20 mm, 100 Ohm feed width 0.51 mm, er = 3.0, h = 0.76 mm
+-- Single 5.8 GHz Inset-Fed Microstrip Patch Element on 0.76 mm Teflon (GPUEMS Optimized)
+-- Tuned for 100 Ohm match at 5.80 GHz with increased coplanar clearance for 4x4 single-layer array.
 
 local F0: number = 5.8e9
 local EPS_R: number = 3.0
 local TAN_D: number = 0.0018
 local H: number = 0.76
 
-local PATCH_W: number = 18.27
-local PATCH_L: number = 14.64
-local INSET: number = 4.20
+local PATCH_W: number = 16.50
+local PATCH_L: number = 13.62
+local INSET: number = 4.55
 local GAP: number = 0.50
 local FEED_W: number = 0.51
 local FEED_L: number = 6.00
@@ -17,7 +16,9 @@ local FEED_L: number = 6.00
 local BOARD_X: number = 18.0
 local BOARD_Y_MIN: number = -14.0
 local BOARD_Y_MAX: number =  18.0
-local AIR: number = 14.0
+local AIR_XY: number = 16.0
+local AIR_Z_LO: number = 15.0  -- >= 14 cells below ground (8 CPML + 2 NF2FF margin + 4 air buffer)
+local AIR_Z_HI: number = 22.0  -- >= 20 cells above patch  (8 CPML + 2 NF2FF margin + 10 air buffer)
 
 local function graded(keys: { number }, max_step: number, tol: number): { number }
     table.sort(keys)
@@ -35,20 +36,23 @@ local function graded(keys: { number }, max_step: number, tol: number): { number
 end
 
 local x_lines = graded({
-    -BOARD_X - AIR, -BOARD_X, -0.5 * PATCH_W,
+    -BOARD_X - AIR_XY, -BOARD_X, -0.5 * PATCH_W,
     -0.5 * FEED_W - GAP, -0.5 * FEED_W, 0.0, 0.5 * FEED_W, 0.5 * FEED_W + GAP,
-    0.5 * PATCH_W, BOARD_X, BOARD_X + AIR,
-}, 0.75, 0.12)
+    0.5 * PATCH_W, BOARD_X, BOARD_X + AIR_XY,
+}, 0.65, 0.12)
 
 local y_lines = graded({
-    BOARD_Y_MIN - AIR, BOARD_Y_MIN, -FEED_L, 0.0, INSET, PATCH_L, BOARD_Y_MAX, BOARD_Y_MAX + AIR,
-}, 0.75, 0.12)
+    BOARD_Y_MIN - AIR_XY, BOARD_Y_MIN, -FEED_L, 0.0, INSET, PATCH_L, BOARD_Y_MAX, BOARD_Y_MAX + AIR_XY,
+}, 0.65, 0.12)
 
-local z_lines = graded({
-    -AIR * 0.6, 0.0, H * 0.25, H * 0.5, H * 0.75, H, H + AIR,
-}, 1.0, 0.10)
+local z_lo = graded({ -AIR_Z_LO, 0.0 }, 1.0, 0.10)
+local z_hi = graded({ H, H + AIR_Z_HI }, 1.0, 0.10)
+local z_lines = {}
+for i = 1, #z_lo - 1 do table.insert(z_lines, z_lo[i]) end
+for k = 0, 4 do table.insert(z_lines, H * k / 4) end
+for i = 2, #z_hi do table.insert(z_lines, z_hi[i]) end
 
-ems.name("Single 5.8 GHz Teflon Inset Patch")
+ems.name("Single 5.8 GHz Teflon Inset Patch (Optimized)")
 ems.grid({ x = x_lines, y = y_lines, z = z_lines, unit = 1e-3 })
 
 ems.boundaries({
@@ -67,7 +71,7 @@ ems.box("teflon", { start = { -BOARD_X, BOARD_Y_MIN, 0.0 }, stop = { BOARD_X, BO
 ems.box("copper", { start = { -BOARD_X, BOARD_Y_MIN, 0.0 }, stop = { BOARD_X, BOARD_Y_MAX, 0.0 }, priority = 10 })
 
 -- Inset-fed patch copper at z = H (resonant along Y)
-ems.box("copper", { start = { -0.5 * FEED_W, -FEED_L, H }, stop = { 0.5 * FEED_W, INSET, H }, priority = 12 })
+ems.box("copper", { start = { -0.5 * FEED_W, -FEED_L, H }, stop = { 0.5 * FEED_W, INSET + 0.05, H }, priority = 12 })
 ems.box("copper", { start = { -0.5 * PATCH_W, 0.0, H }, stop = { -0.5 * FEED_W - GAP, PATCH_L, H }, priority = 12 })
 ems.box("copper", { start = {  0.5 * FEED_W + GAP, 0.0, H }, stop = {  0.5 * PATCH_W, PATCH_L, H }, priority = 12 })
 ems.box("copper", { start = { -0.5 * PATCH_W, INSET, H }, stop = {  0.5 * PATCH_W, PATCH_L, H }, priority = 12 })
@@ -77,17 +81,17 @@ ems.lumped_port({
     id = 1,
     r = 100.0,
     axis = "z",
-    start = { 0.0, -FEED_L, 0.0 },
-    stop  = { 0.0, -FEED_L, H },
+    start = { -0.5 * FEED_W, -FEED_L, 0.0 },
+    stop  = {  0.5 * FEED_W, -FEED_L, H },
     excite = true,
     amplitude = 1.0,
 })
 
 ems.probe({ name = "broadside_ey", pos = { 0.0, 0.5 * PATCH_L, H + 8.0 }, field = "ey" })
 ems.nf2ff({ freqs = { F0 }, margin = 2 })
-ems.sim({ max_steps = 8000, end_energy_db = -45.0 })
+ems.sim({ max_steps = 18000, end_energy_db = -40.0 })
 
 print(string.format(
-    "Loaded Single 5.8 GHz Inset Patch (18.27x14.64 mm) | grid %dx%dx%d (%.2fM cells)",
-    #x_lines, #y_lines, #z_lines, (#x_lines * #y_lines * #z_lines) / 1e6
+    "Loaded Single 5.8 GHz Inset Patch (%.2fx%.2f mm, inset %.2f mm) | grid %dx%dx%d (%.2fM cells)",
+    PATCH_W, PATCH_L, INSET, #x_lines, #y_lines, #z_lines, (#x_lines * #y_lines * #z_lines) / 1e6
 ))
