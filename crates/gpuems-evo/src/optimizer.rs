@@ -97,7 +97,7 @@ impl ParametricOptimizer {
             pop_size,
             generation: 0,
             best_vec: defaults,
-            best_fit: f64::NEG_INFINITY,
+            best_fit: -1e30,
             de_pop: Vec::new(),
             de_fit: Vec::new(),
             de_trials: Vec::new(),
