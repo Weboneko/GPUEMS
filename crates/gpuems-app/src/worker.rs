@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use gpuems_core::{
@@ -32,6 +32,10 @@ pub enum WorkerCmd {
     },
     ComputeSParams,
     ComputeFarField,
+    SetLiveTelemetry {
+        auto_farfield: bool,
+        auto_sparams: bool,
+    },
     SweepAllPorts {
         backend: BackendChoice,
     },
@@ -162,6 +166,10 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
     let mut slice_index = 0usize;
     let mut quantity = FieldQuantity::Ez;
     let mut batch_size = 16usize;
+    let mut auto_farfield = false;
+    let mut auto_sparams = false;
+    let mut last_live_ff = Instant::now();
+    let mut last_live_sp = Instant::now();
 
     let emit = |ev: WorkerEvent| {
         let _ = ev_tx.send(ev);
@@ -195,6 +203,15 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
                 WorkerCmd::Shutdown => return,
                 WorkerCmd::SetRunning(r) => {
                     running = r;
+                    last_live_ff = Instant::now();
+                    last_live_sp = Instant::now();
+                }
+                WorkerCmd::SetLiveTelemetry {
+                    auto_farfield: af,
+                    auto_sparams: asp,
+                } => {
+                    auto_farfield = af;
+                    auto_sparams = asp;
                 }
                 WorkerCmd::StepOnce => {
                     running = false;
@@ -567,6 +584,26 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
                                 LogLevel::Error,
                                 format!("Slice read failed: {e}"),
                             )),
+                        }
+                        // Periodic live 3D far-field lobe & S-parameter auto-refresh while running
+                        if running && !stats.converged {
+                            if auto_farfield && last_live_ff.elapsed() >= Duration::from_millis(850)
+                            {
+                                last_live_ff = Instant::now();
+                                if let Ok(Some(pat)) = s.compute_farfield(0) {
+                                    emit(WorkerEvent::FarFieldReady(pat));
+                                }
+                            }
+                            if auto_sparams && last_live_sp.elapsed() >= Duration::from_millis(750)
+                            {
+                                last_live_sp = Instant::now();
+                                if let Some(sc) = &active_scene
+                                    && let Some(mat) = extract_sparam_matrix(s.as_ref(), sc)
+                                {
+                                    cached_sparam = Some(mat.clone());
+                                    emit(WorkerEvent::SParamsReady(mat));
+                                }
+                            }
                         }
                         if stats.converged {
                             running = false;

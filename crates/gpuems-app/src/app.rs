@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke};
 use gpuems_core::{BackendChoice, ProjectFile, ProjectMode, SceneSpec};
@@ -11,6 +12,7 @@ use gpuems_qucs::Schematic;
 use crate::console::{ConsolePanel, LogLevel};
 use crate::editor::LuauEditor;
 use crate::plots::{SParamPlotView, farfield_polar_ui};
+use crate::preview_worker::PreviewWorker;
 use crate::projects_ui::{ProjectHubAction, ProjectsHub};
 use crate::schematic_ui::{SchematicAction, SchematicWorkspace};
 use crate::theme::{ACCENT, BG, BG_DARK, BORDER, OK, TEXT, TEXT_MUTED, accent_button, apply_theme};
@@ -56,6 +58,14 @@ pub struct GpuemsApp {
     farfield_pattern: Option<FarFieldPattern>,
     console: ConsolePanel,
     worker: SolverWorker,
+    preview_worker: PreviewWorker,
+    auto_preview: bool,
+    preview_gen: u64,
+    last_editor_rev: u64,
+    pending_preview_since: Option<Instant>,
+    preview_in_flight: bool,
+    scene_needs_gpu_compile: bool,
+    last_live_telemetry: (bool, bool),
 
     active_scene: Option<SceneSpec>,
     backend_info: Option<BackendInfo>,
@@ -86,6 +96,7 @@ impl GpuemsApp {
         );
 
         let worker = SolverWorker::spawn(cc.egui_ctx.clone());
+        let preview_worker = PreviewWorker::spawn(Some(cc.egui_ctx.clone()));
         let project = ProjectFile::new("Untitled Project", "scene.luau");
 
         let mut app = Self {
@@ -108,6 +119,14 @@ impl GpuemsApp {
             farfield_pattern: None,
             console,
             worker,
+            preview_worker,
+            auto_preview: true,
+            preview_gen: 0,
+            last_editor_rev: 0,
+            pending_preview_since: None,
+            preview_in_flight: false,
+            scene_needs_gpu_compile: false,
+            last_live_telemetry: (false, false),
             active_scene: None,
             backend_info: None,
             last_stats: None,
@@ -126,8 +145,11 @@ impl GpuemsApp {
 
     fn compile_and_load(&mut self, auto_run: bool) {
         self.editor.clear_error();
+        self.pending_preview_since = None;
+        self.last_editor_rev = self.editor.revision;
         match eval_scene_named(&self.editor.source, &self.editor.file_label) {
             Ok(eval) => {
+                self.scene_needs_gpu_compile = false;
                 for line in eval.logs {
                     self.console.push(LogLevel::Lua, line);
                 }
@@ -142,6 +164,93 @@ impl GpuemsApp {
                 self.editor.set_error(err.line(), msg.clone());
                 self.console.push(LogLevel::Error, msg);
             }
+        }
+    }
+
+    fn drain_preview_events(&mut self) {
+        while let Some(out) = self.preview_worker.try_recv() {
+            if out.generation < self.preview_gen {
+                continue;
+            }
+            self.preview_in_flight = false;
+            match out.result {
+                Ok(scene) => {
+                    self.editor.clear_error();
+                    let primitives: Vec<_> = scene
+                        .primitives
+                        .iter()
+                        .map(|p| {
+                            let is_pec = scene
+                                .materials
+                                .iter()
+                                .find(|m| m.name == p.material)
+                                .is_some_and(|m| m.pec);
+                            (p.clone(), is_pec)
+                        })
+                        .collect();
+                    self.viewport3d.update_scene_preserve_camera(&scene);
+                    self.viewport
+                        .update_scene_metadata_preserve_view(scene.grid.clone(), primitives);
+                }
+                Err((line, msg)) => {
+                    // Show inline diagnostic while keeping the last valid 3D mesh visible
+                    self.editor.set_error(line, msg);
+                }
+            }
+        }
+    }
+
+    fn tick_live_preview(&mut self, ctx: &egui::Context) {
+        if self.editor.revision != self.last_editor_rev {
+            self.last_editor_rev = self.editor.revision;
+            self.scene_needs_gpu_compile = true;
+            if self.auto_preview && !self.running {
+                if self.editor.immediate_preview {
+                    self.editor.immediate_preview = false;
+                    self.pending_preview_since = None;
+                    self.dispatch_preview();
+                } else {
+                    self.pending_preview_since = Some(Instant::now());
+                    ctx.request_repaint_after(Duration::from_millis(210));
+                }
+            }
+        }
+
+        if let Some(since) = self.pending_preview_since {
+            if !self.auto_preview || self.running {
+                self.pending_preview_since = None;
+            } else if since.elapsed() >= Duration::from_millis(200) {
+                self.pending_preview_since = None;
+                self.dispatch_preview();
+            } else {
+                let rem = Duration::from_millis(200).saturating_sub(since.elapsed());
+                ctx.request_repaint_after(rem + Duration::from_millis(10));
+            }
+        }
+    }
+
+    fn dispatch_preview(&mut self) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.preview_in_flight = true;
+        self.preview_worker.request(
+            self.preview_gen,
+            self.editor.source.clone(),
+            self.editor.file_label.clone(),
+        );
+    }
+
+    fn sync_live_telemetry(&mut self) {
+        let auto_ff = self.mode == AppMode::Em3D
+            && (self.preview_tab == PreviewTab::FarField
+                || (self.preview_tab == PreviewTab::View3D && self.viewport3d.show_farfield));
+        let auto_sp = self.mode == AppMode::Em3D && self.preview_tab == PreviewTab::SParams;
+        let next = (auto_ff, auto_sp);
+        if next != self.last_live_telemetry {
+            self.last_live_telemetry = next;
+            self.worker.send(WorkerCmd::SetLiveTelemetry {
+                auto_farfield: auto_ff,
+                auto_sparams: auto_sp,
+            });
         }
     }
 
@@ -722,12 +831,19 @@ impl GpuemsApp {
                                 }
                                 if accent_button(ui, "STEP", false).clicked() {
                                     self.running = false;
+                                    if self.scene_needs_gpu_compile {
+                                        self.compile_and_load(false);
+                                    }
                                     self.worker.send(WorkerCmd::StepOnce);
                                 }
                                 let run_label = if self.running { "PAUSE" } else { "RUN" };
                                 if accent_button(ui, run_label, self.running).clicked() {
-                                    self.running = !self.running;
-                                    self.worker.send(WorkerCmd::SetRunning(self.running));
+                                    if !self.running && self.scene_needs_gpu_compile {
+                                        self.compile_and_load(true);
+                                    } else {
+                                        self.running = !self.running;
+                                        self.worker.send(WorkerCmd::SetRunning(self.running));
+                                    }
                                 }
                             }
                             AppMode::Schematic => {
@@ -840,6 +956,8 @@ impl GpuemsApp {
 impl eframe::App for GpuemsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_worker_events();
+        self.drain_preview_events();
+        self.sync_live_telemetry();
 
         // Global shortcuts (most-specific Shift combos checked first)
         let (ctrl_shift_s, ctrl_s, ctrl_o, ctrl_shift_p, ctrl_enter) = ui.input_mut(|i| {
@@ -950,6 +1068,8 @@ impl eframe::App for GpuemsApp {
                     self.switch_variant(idx);
                 } else if reload_triggered {
                     self.compile_and_load(true);
+                } else {
+                    self.tick_live_preview(ui.ctx());
                 }
 
                 // Right Pane: Top = wgpu Simulation Preview, Bottom = Console
@@ -1025,6 +1145,21 @@ impl eframe::App for GpuemsApp {
                                                     .clicked()
                                             {
                                                 self.worker.send(WorkerCmd::ComputeSParams);
+                                            }
+                                            ui.separator();
+                                            let live_lbl = if self.preview_in_flight {
+                                                "LIVE 3D..."
+                                            } else {
+                                                "LIVE 3D"
+                                            };
+                                            if accent_button(ui, live_lbl, self.auto_preview)
+                                                .on_hover_text("Automatically update 3D geometry preview as you edit Luau")
+                                                .clicked()
+                                            {
+                                                self.auto_preview = !self.auto_preview;
+                                                if self.auto_preview && !self.running {
+                                                    self.dispatch_preview();
+                                                }
                                             }
                                         });
                                     });

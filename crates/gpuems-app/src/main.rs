@@ -5,6 +5,7 @@ mod console;
 mod editor;
 mod part_preview;
 mod plots;
+mod preview_worker;
 mod projects_ui;
 mod schematic_ui;
 mod theme;

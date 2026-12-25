@@ -689,6 +689,16 @@ impl Default for Viewport3D {
 
 impl Viewport3D {
     pub fn set_scene(&mut self, scene: &SceneSpec) {
+        self.rebuild_geometry(scene, true);
+    }
+
+    /// Smoothly update 3D geometry meshes during live Luau edits while preserving
+    /// camera orbit (`yaw`, `pitch`, `distance`, `target`) and far-field overlay.
+    pub fn update_scene_preserve_camera(&mut self, scene: &SceneSpec) {
+        self.rebuild_geometry(scene, false);
+    }
+
+    fn rebuild_geometry(&mut self, scene: &SceneSpec, clear_farfield: bool) {
         let (bmin, bmax) = scene.grid.bounds();
         let center = [
             0.5 * (bmin[0] + bmax[0]),
@@ -813,7 +823,9 @@ impl Viewport3D {
 
         self.geom_mesh = Arc::new(tris);
         self.geom_lines = Arc::new(lines);
-        self.farfield_mesh = Arc::new(Vec::new());
+        if clear_farfield {
+            self.farfield_mesh = Arc::new(Vec::new());
+        }
         self.rebuild_combined_mesh();
     }
 
@@ -1445,5 +1457,55 @@ fn push_sphere_solid(
             let (v01, _) = pt(t0, p1);
             push_quad(out, v00, v10, v11, v01, n00, c);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_scene_preserve_camera_keeps_orbit_state() {
+        let mut vp = Viewport3D {
+            yaw: 1.23,
+            pitch: -0.42,
+            distance: 3.15,
+            target: [0.1, -0.2, 0.3],
+            ..Default::default()
+        };
+
+        let s1 = gpuems_lua::eval_scene(
+            r#"
+ems.uniform_grid({ nx = 24, ny = 24, nz = 24, dx = 1e-3 })
+ems.material("copper", { pec = true })
+ems.box("copper", { start = { 0, 0, 0 }, stop = { 4e-3, 4e-3, 1e-3 }, priority = 10 })
+"#,
+        )
+        .unwrap()
+        .scene;
+        vp.update_scene_preserve_camera(&s1);
+        assert!(!vp.geom_mesh.is_empty());
+        assert_eq!(vp.yaw, 1.23);
+        assert_eq!(vp.pitch, -0.42);
+        assert_eq!(vp.distance, 3.15);
+        assert_eq!(vp.target, [0.1, -0.2, 0.3]);
+
+        let s2 = gpuems_lua::eval_scene(
+            r#"
+ems.uniform_grid({ nx = 24, ny = 24, nz = 24, dx = 1e-3 })
+ems.material("copper", { pec = true })
+ems.box("copper", { start = { 0, 0, 0 }, stop = { 4e-3, 4e-3, 1e-3 }, priority = 10 })
+ems.box("copper", { start = { 6e-3, 0, 0 }, stop = { 10e-3, 4e-3, 1e-3 }, priority = 10 })
+"#,
+        )
+        .unwrap()
+        .scene;
+        let prev_verts = vp.geom_mesh.len();
+        vp.update_scene_preserve_camera(&s2);
+        assert!(vp.geom_mesh.len() > prev_verts);
+        assert_eq!(vp.yaw, 1.23);
+        assert_eq!(vp.pitch, -0.42);
+        assert_eq!(vp.distance, 3.15);
+        assert_eq!(vp.target, [0.1, -0.2, 0.3]);
     }
 }

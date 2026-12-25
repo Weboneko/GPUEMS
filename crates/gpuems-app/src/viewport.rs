@@ -339,6 +339,23 @@ impl FieldViewport {
         self.rebuild_axis_coords();
     }
 
+    /// Update 2D geometry overlay and grid during live edits while keeping zoom, pan, and slice index intact.
+    pub fn update_scene_metadata_preserve_view(
+        &mut self,
+        grid: Grid3D,
+        primitives: Vec<(PrimitiveSpec, bool)>,
+    ) {
+        let max_idx = match self.plane {
+            SlicePlane::Xy => grid.nz().saturating_sub(1),
+            SlicePlane::Xz => grid.ny().saturating_sub(1),
+            SlicePlane::Yz => grid.nx().saturating_sub(1),
+        };
+        self.slice_index = self.slice_index.min(max_idx);
+        self.grid = Some(grid);
+        self.primitives = primitives;
+        self.rebuild_axis_coords();
+    }
+
     fn rebuild_axis_coords(&mut self) {
         let Some(g) = &self.grid else {
             self.axis_coords_cache = Arc::new(Vec::new());

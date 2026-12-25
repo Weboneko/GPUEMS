@@ -23,6 +23,8 @@ const TYPING_COALESCE_SECS: f64 = 0.45;
 pub struct LuauEditor {
     pub source: String,
     pub dirty: bool,
+    pub revision: u64,
+    pub immediate_preview: bool,
     pub error_line: Option<usize>,
     pub error_message: Option<String>,
     pub file_label: String,
@@ -39,6 +41,8 @@ impl LuauEditor {
             last_committed: initial_source.clone(),
             source: initial_source,
             dirty: false,
+            revision: 0,
+            immediate_preview: false,
             error_line: None,
             error_message: None,
             file_label: file_label.into(),
@@ -54,6 +58,8 @@ impl LuauEditor {
         self.source = source;
         self.file_label = label.into();
         self.dirty = false;
+        self.revision = self.revision.wrapping_add(1);
+        self.immediate_preview = false;
         self.error_line = None;
         self.error_message = None;
         self.undo_stack.clear();
@@ -110,6 +116,8 @@ impl LuauEditor {
         }
         self.last_edit_time = now;
         self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+        self.immediate_preview = false;
     }
 
     pub fn undo(&mut self) -> bool {
@@ -118,6 +126,8 @@ impl LuauEditor {
             self.source = self.last_committed.clone();
             self.pending_edit = false;
             self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
+            self.immediate_preview = true;
             return true;
         }
         if let Some(prev) = self.undo_stack.pop() {
@@ -126,6 +136,8 @@ impl LuauEditor {
             self.last_committed = prev;
             self.pending_edit = false;
             self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
+            self.immediate_preview = true;
             return true;
         }
         false
@@ -140,6 +152,8 @@ impl LuauEditor {
             self.last_committed = next;
             self.pending_edit = false;
             self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
+            self.immediate_preview = true;
             return true;
         }
         false
