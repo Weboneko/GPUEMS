@@ -23,6 +23,7 @@
 *.s4p
 sim_out/
 tmp/
+evo_checkpoint.json
 
 # IDE & Editors
 .vscode/
