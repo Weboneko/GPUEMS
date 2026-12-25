@@ -160,13 +160,33 @@ impl PrimitiveKind {
     pub fn contains(&self, p: [f64; 3]) -> bool {
         match *self {
             Self::Box3D { start, stop } => {
-                let x0 = start[0].min(stop[0]);
-                let x1 = start[0].max(stop[0]);
-                let y0 = start[1].min(stop[1]);
-                let y1 = start[1].max(stop[1]);
-                let z0 = start[2].min(stop[2]);
-                let z1 = start[2].max(stop[2]);
-                p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1 && p[2] >= z0 && p[2] <= z1
+                // Allow a tiny tolerance on degenerate (2D sheet / 1D wire) axes so zero-thickness
+                // metal planes placed on grid lines never miss due to float rounding.
+                const SHEET_EPS: f64 = 1e-11;
+                let (x0, x1) = (start[0].min(stop[0]), start[0].max(stop[0]));
+                let (y0, y1) = (start[1].min(stop[1]), start[1].max(stop[1]));
+                let (z0, z1) = (start[2].min(stop[2]), start[2].max(stop[2]));
+                let ex = if (x1 - x0) < SHEET_EPS {
+                    SHEET_EPS
+                } else {
+                    0.0
+                };
+                let ey = if (y1 - y0) < SHEET_EPS {
+                    SHEET_EPS
+                } else {
+                    0.0
+                };
+                let ez = if (z1 - z0) < SHEET_EPS {
+                    SHEET_EPS
+                } else {
+                    0.0
+                };
+                p[0] >= x0 - ex
+                    && p[0] <= x1 + ex
+                    && p[1] >= y0 - ey
+                    && p[1] <= y1 + ey
+                    && p[2] >= z0 - ez
+                    && p[2] <= z1 + ez
             }
             Self::Sphere { center, radius } => {
                 let dx = p[0] - center[0];

@@ -450,10 +450,28 @@ impl CompiledScene {
             let mut voltage_cells = Vec::new();
             let e_scale = (port.amplitude as f64 / length) as f32;
 
+            // Yee electric edges along the port axis span `lo..hi` (exclusive of top node when hi > lo)
+            // so a vertical microstrip port stays strictly between ground and trace.
+            let ix_end = if port.axis == Axis::X && ix1 > ix0 {
+                ix1 - 1
+            } else {
+                ix1
+            };
+            let iy_end = if port.axis == Axis::Y && iy1 > iy0 {
+                iy1 - 1
+            } else {
+                iy1
+            };
+            let iz_end = if port.axis == Axis::Z && iz1 > iz0 {
+                iz1 - 1
+            } else {
+                iz1
+            };
+
             #[allow(clippy::needless_range_loop)]
-            for k in iz0..=iz1 {
-                for j in iy0..=iy1 {
-                    for i in ix0..=ix1 {
+            for k in iz0..=iz_end {
+                for j in iy0..=iy_end {
+                    for i in ix0..=ix_end {
                         let idx = grid.idx(i, j, k);
                         match port.axis {
                             Axis::X => ex_ids[idx] = port_e_id,
