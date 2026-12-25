@@ -643,7 +643,8 @@ fn extract_slice_kernel(
     }
 }
 
-/// On-GPU E-field energy reduction (one partial sum per 256-thread cube).
+/// On-GPU E-field energy reduction via grid-stride loop (<= 1024 cubes -> 4 KB readback,
+/// never exceeds WGPU's 65535 dispatch limit even on 100M+ cell grids).
 /// Binds 4 storage buffers.
 #[cube(launch_unchecked)]
 fn energy_partial_sum_kernel(
@@ -652,28 +653,32 @@ fn energy_partial_sum_kernel(
     ez: &Array<f32>,
     partials: &mut Array<f32>,
     total_len: u32,
+    grid_stride: u32,
 ) {
     let tid = UNIT_POS as usize;
-    let gid = ABSOLUTE_POS;
+    let mut gid = ABSOLUTE_POS;
+    let stride = grid_stride as usize;
+    let len = total_len as usize;
     let mut shared = SharedMemory::<f32>::new(256usize);
 
     let mut acc = 0.0f32;
-    if gid < total_len as usize {
+    while gid < len {
         let a = ex[gid];
         let b = ey[gid];
         let c = ez[gid];
-        acc = a * a + b * b + c * c;
+        acc += a * a + b * b + c * c;
+        gid += stride;
     }
     shared[tid] = acc;
     sync_cube();
 
-    let mut stride = 128usize;
-    while stride > 0usize {
-        if tid < stride {
-            shared[tid] += shared[tid + stride];
+    let mut s = 128usize;
+    while s > 0usize {
+        if tid < s {
+            shared[tid] += shared[tid + s];
         }
         sync_cube();
-        stride /= 2usize;
+        s /= 2usize;
     }
 
     if tid == 0usize {
@@ -681,12 +686,15 @@ fn energy_partial_sum_kernel(
     }
 }
 
-/// Zero a device `f32` buffer in parallel on GPU.
+/// Zero a device `f32` buffer in parallel via grid-stride loop (safe for any grid size on WGPU).
 #[cube(launch_unchecked)]
-fn zero_f32_kernel(buf: &mut Array<f32>, len: u32) {
-    let idx = ABSOLUTE_POS;
-    if idx < len as usize {
+fn zero_f32_kernel(buf: &mut Array<f32>, len: u32, grid_stride: u32) {
+    let mut idx = ABSOLUTE_POS;
+    let total = len as usize;
+    let stride = grid_stride as usize;
+    while idx < total {
         buf[idx] = 0.0f32;
+        idx += stride;
     }
 }
 
@@ -914,7 +922,7 @@ impl<R: Runtime> CubeClBackend<R> {
         let probe_scratch_cap = scene.probes.len().max(1) * 256;
         let probe_scratch = client.empty(probe_scratch_cap * std::mem::size_of::<f32>());
 
-        let energy_groups = padded_len.div_ceil(256);
+        let energy_groups = padded_len.div_ceil(256).clamp(1, 1024);
         let energy_partials = client.empty(energy_groups * std::mem::size_of::<f32>());
 
         let probes = scene
@@ -1309,6 +1317,7 @@ impl<R: Runtime> CubeClBackend<R> {
     }
 
     fn compute_energy_gpu(&self) -> SolverResult<f64> {
+        let grid_stride = (self.energy_groups * 256) as u32;
         unsafe {
             energy_partial_sum_kernel::launch_unchecked::<R>(
                 &self.client,
@@ -1319,6 +1328,7 @@ impl<R: Runtime> CubeClBackend<R> {
                 ArrayArg::from_raw_parts(self.ez.clone(), self.padded_len),
                 ArrayArg::from_raw_parts(self.energy_partials.clone(), self.energy_groups),
                 self.padded_len as u32,
+                grid_stride,
             );
         }
         let bytes = self
@@ -1334,13 +1344,16 @@ impl<R: Runtime> CubeClBackend<R> {
         if len == 0 {
             return;
         }
+        let groups = len.div_ceil(256).clamp(1, 4096) as u32;
+        let grid_stride = groups * 256;
         unsafe {
             zero_f32_kernel::launch_unchecked::<R>(
                 &self.client,
-                CubeCount::Static((len as u32).div_ceil(256), 1, 1),
+                CubeCount::Static(groups, 1, 1),
                 CubeDim::new_1d(256),
                 ArrayArg::from_raw_parts(handle.clone(), len),
                 len as u32,
+                grid_stride,
             );
         }
     }
