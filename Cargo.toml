@@ -7,6 +7,7 @@ members = [
     "crates/gpuems-openems",
     "crates/gpuems-qucs",
     "crates/gpuems-evo",
+    "crates/gpuems-ml",
     "crates/gpuems-app",
 ]
 

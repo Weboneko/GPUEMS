@@ -23,7 +23,11 @@
 *.s4p
 sim_out/
 tmp/
+data/
 evo_checkpoint.json
+ml_checkpoint.json
+*.gpuds
+*.gpuml
 
 # IDE & Editors
 .vscode/
