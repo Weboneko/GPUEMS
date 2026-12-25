@@ -396,6 +396,16 @@ impl Linear {
     /// Forward pass: `x: [batch, in_dim]` -> `y: [batch, out_dim]`.
     pub fn forward(&self, x: &[f32], batch: usize) -> Vec<f32> {
         debug_assert_eq!(x.len(), batch * self.in_dim);
+        if let Some(y_gpu) = crate::gpu_ops::try_linear_forward(
+            x,
+            &self.w.data,
+            &self.b.data,
+            batch,
+            self.in_dim,
+            self.out_dim,
+        ) {
+            return y_gpu;
+        }
         let mut y = vec![0.0f32; batch * self.out_dim];
         let in_d = self.in_dim;
         let out_d = self.out_dim;
@@ -444,6 +454,26 @@ impl Linear {
         let out_d = self.out_dim;
         debug_assert_eq!(x.len(), batch * in_d);
         debug_assert_eq!(dy.len(), batch * out_d);
+
+        if let Some((dx_gpu, param_grads)) = crate::gpu_ops::try_linear_backward(
+            x,
+            &self.w.data,
+            dy,
+            batch,
+            in_d,
+            out_d,
+            accum_params,
+        ) {
+            if let Some((dw, db)) = param_grads {
+                for (dst, src) in self.w.grad.iter_mut().zip(dw.iter()) {
+                    *dst += *src;
+                }
+                for (dst, src) in self.b.grad.iter_mut().zip(db.iter()) {
+                    *dst += *src;
+                }
+            }
+            return dx_gpu;
+        }
 
         let mut dx = vec![0.0f32; batch * in_d];
         let w = &self.w.data;
@@ -570,6 +600,23 @@ impl Conv2d {
     pub fn forward(&self, x: &[f32], batch: usize, h: usize, w: usize) -> Vec<f32> {
         let h_out = self.out_dim(h);
         let w_out = self.out_dim(w);
+        if let Some(y_gpu) = crate::gpu_ops::try_conv2d_forward(
+            x,
+            &self.w.data,
+            &self.b.data,
+            batch,
+            self.c_in,
+            self.c_out,
+            h,
+            w,
+            h_out,
+            w_out,
+            self.kernel,
+            self.stride,
+            self.pad,
+        ) {
+            return y_gpu;
+        }
         let hw_out = h_out * w_out;
         let c_in = self.c_in;
         let c_out = self.c_out;
@@ -666,6 +713,32 @@ impl Conv2d {
     ) -> Vec<f32> {
         let h_out = self.out_dim(h);
         let w_out = self.out_dim(w);
+        if let Some((dx_gpu, param_grads)) = crate::gpu_ops::try_conv2d_backward(
+            x,
+            &self.w.data,
+            dy,
+            batch,
+            self.c_in,
+            self.c_out,
+            h,
+            w,
+            h_out,
+            w_out,
+            self.kernel,
+            self.stride,
+            self.pad,
+            accum_params,
+        ) {
+            if let Some((dw, db)) = param_grads {
+                for (dst, src) in self.w.grad.iter_mut().zip(dw.iter()) {
+                    *dst += *src;
+                }
+                for (dst, src) in self.b.grad.iter_mut().zip(db.iter()) {
+                    *dst += *src;
+                }
+            }
+            return dx_gpu;
+        }
         let hw_out = h_out * w_out;
         let c_in = self.c_in;
         let c_out = self.c_out;
@@ -971,15 +1044,26 @@ impl FiLM {
 
 /// Apply `SiLU` elementwise returning `(y)`.
 pub fn silu_forward(x: &[f32]) -> Vec<f32> {
-    x.iter().map(|&v| silu(v)).collect()
+    if x.len() >= 16_384 {
+        x.par_iter().map(|&v| silu(v)).collect()
+    } else {
+        x.iter().map(|&v| silu(v)).collect()
+    }
 }
 
 /// Elementwise `SiLU` backward: `dx = dy * silu'(x)`.
 pub fn silu_backward(x: &[f32], dy: &[f32]) -> Vec<f32> {
-    x.iter()
-        .zip(dy.iter())
-        .map(|(&xv, &dv)| dv * silu_grad(xv))
-        .collect()
+    if x.len() >= 16_384 {
+        x.par_iter()
+            .zip(dy.par_iter())
+            .map(|(&xv, &dv)| dv * silu_grad(xv))
+            .collect()
+    } else {
+        x.iter()
+            .zip(dy.iter())
+            .map(|(&xv, &dv)| dv * silu_grad(xv))
+            .collect()
+    }
 }
 
 #[cfg(test)]

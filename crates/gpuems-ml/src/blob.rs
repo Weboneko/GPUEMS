@@ -15,7 +15,14 @@ use crate::surrogate::SurrogateEnsemble;
 pub const GPUML_MAGIC: &[u8; 8] = b"GPUML\0\0\0";
 pub const GPUDS_MAGIC: &[u8; 8] = b"GPUDS\0\0\0";
 pub const GPUML_SCHEMA_VERSION: u32 = 1;
-pub const GPUDS_SCHEMA_VERSION: u32 = 1;
+pub const GPUDS_SCHEMA_VERSION_V1: u32 = 1;
+pub const GPUDS_SCHEMA_VERSION: u32 = 2;
+
+/// Per-sample label availability bitmask for `.gpuds` v2 (enables masked multi-task training
+/// across external CST/HFSS S11-only datasets and native GPUEMS FDTD+NF2FF datasets).
+pub const FLAG_HAS_S11: u32 = 1 << 0;
+pub const FLAG_HAS_FARFIELD: u32 = 1 << 1;
+pub const FLAG_IS_NATIVE_FDTD: u32 = 1 << 2;
 
 /// Weight storage precision inside a `.gpuml` blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,7 +322,7 @@ impl AntennaMlModel {
     }
 }
 
-/// One compact supervised FDTD training sample stored in `.gpuds` datasets and the live replay buffer.
+/// One compact supervised FDTD/EM training sample stored in `.gpuds` datasets and the live replay buffer.
 #[derive(Debug, Clone)]
 pub struct FdtdSample {
     pub grid_res: usize,
@@ -325,6 +332,10 @@ pub struct FdtdSample {
     pub target: [f32; SURR_OUT_DIM],
     /// Scalar RF fitness score recorded during simulation (used to select elite designs).
     pub fitness: f32,
+    /// Label availability mask (`FLAG_HAS_S11 | FLAG_HAS_FARFIELD | FLAG_IS_NATIVE_FDTD`).
+    pub label_flags: u32,
+    /// Relative loss weight during training (default `1.0`).
+    pub sample_weight: f32,
 }
 
 impl FdtdSample {
@@ -340,7 +351,21 @@ impl FdtdSample {
             cond,
             target,
             fitness,
+            label_flags: FLAG_HAS_S11 | FLAG_HAS_FARFIELD | FLAG_IS_NATIVE_FDTD,
+            sample_weight: 1.0,
         }
+    }
+
+    pub fn has_s11(&self) -> bool {
+        (self.label_flags & FLAG_HAS_S11) != 0
+    }
+
+    pub fn has_farfield(&self) -> bool {
+        (self.label_flags & FLAG_HAS_FARFIELD) != 0
+    }
+
+    pub fn is_native_fdtd(&self) -> bool {
+        (self.label_flags & FLAG_IS_NATIVE_FDTD) != 0
     }
 
     pub fn unpack_copper_f32(&self) -> Vec<f32> {
@@ -348,7 +373,7 @@ impl FdtdSample {
     }
 
     pub fn approx_bytes(&self) -> usize {
-        self.copper_bits.len() + (COND_DIM + SURR_OUT_DIM + 2) * std::mem::size_of::<f32>()
+        self.copper_bits.len() + (COND_DIM + SURR_OUT_DIM + 4) * std::mem::size_of::<f32>()
     }
 }
 
@@ -410,6 +435,12 @@ impl DatasetWriter {
         self.writer
             .write_all(&sample.fitness.to_le_bytes())
             .map_err(|e| e.to_string())?;
+        self.writer
+            .write_all(&sample.label_flags.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        self.writer
+            .write_all(&sample.sample_weight.to_le_bytes())
+            .map_err(|e| e.to_string())?;
         self.count += 1;
         if self.count.is_multiple_of(16) {
             self.writer.flush().map_err(|e| e.to_string())?;
@@ -440,13 +471,14 @@ pub fn load_dataset(path: &Path) -> Result<(usize, Vec<FdtdSample>), String> {
     let mut u4 = [0u8; 4];
     r.read_exact(&mut u4).map_err(|e| e.to_string())?;
     let ver = u32::from_le_bytes(u4);
-    if ver != GPUDS_SCHEMA_VERSION {
+    if ver != GPUDS_SCHEMA_VERSION_V1 && ver != GPUDS_SCHEMA_VERSION {
         return Err(format!("unsupported .gpuds schema {ver}"));
     }
     r.read_exact(&mut u4).map_err(|e| e.to_string())?;
     let grid_res = u32::from_le_bytes(u4) as usize;
     let bit_bytes = (grid_res * grid_res).div_ceil(8);
-    let rec_bytes = bit_bytes + (COND_DIM + SURR_OUT_DIM + 1) * 4;
+    let extra_bytes = if ver >= GPUDS_SCHEMA_VERSION { 8 } else { 0 };
+    let rec_bytes = bit_bytes + (COND_DIM + SURR_OUT_DIM + 1) * 4 + extra_bytes;
 
     let mut raw = Vec::new();
     r.read_to_end(&mut raw).map_err(|e| e.to_string())?;
@@ -483,12 +515,40 @@ pub fn load_dataset(path: &Path) -> Result<(usize, Vec<FdtdSample>), String> {
             raw[cursor + 2],
             raw[cursor + 3],
         ]);
+        cursor += 4;
+        let (label_flags, sample_weight) = if ver >= GPUDS_SCHEMA_VERSION {
+            let flags = u32::from_le_bytes([
+                raw[cursor],
+                raw[cursor + 1],
+                raw[cursor + 2],
+                raw[cursor + 3],
+            ]);
+            cursor += 4;
+            let weight = f32::from_le_bytes([
+                raw[cursor],
+                raw[cursor + 1],
+                raw[cursor + 2],
+                raw[cursor + 3],
+            ]);
+            (
+                flags,
+                if weight.is_finite() && weight > 0.0 {
+                    weight
+                } else {
+                    1.0
+                },
+            )
+        } else {
+            (FLAG_HAS_S11 | FLAG_HAS_FARFIELD | FLAG_IS_NATIVE_FDTD, 1.0)
+        };
         out.push(FdtdSample {
             grid_res,
             copper_bits,
             cond,
             target,
             fitness,
+            label_flags,
+            sample_weight,
         });
     }
     Ok((grid_res, out))

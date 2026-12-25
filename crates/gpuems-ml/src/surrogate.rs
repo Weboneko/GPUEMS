@@ -8,6 +8,7 @@
 
 use rayon::prelude::*;
 
+use crate::blob::{FLAG_HAS_FARFIELD, FLAG_HAS_S11};
 use crate::nn::{
     AdamWConfig, Conv2d, FiLM, Linear, MlRng, Param, silu_backward, silu_forward, step_adamw,
 };
@@ -370,20 +371,24 @@ impl ForwardSurrogate {
         d_copper
     }
 
-    /// Perform one mini-batch training step using physics-weighted Smooth-L1 (Huber) loss
-    /// (upweighting deep S11 resonance dips `< -8 dB` and directivity accuracy).
+    /// Perform one mini-batch training step using masked physics-weighted Smooth-L1 (Huber) loss
+    /// (upweighting deep S11 resonance dips `< -8 dB` and masking missing far-field labels cleanly).
     /// Returns `(loss, s11_mae_db)`.
-    pub fn train_batch(
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_batch_masked(
         &mut self,
         copper_batch: &[f32],
         cond_batch: &[f32],
         target_batch: &[f32],
+        flags_batch: &[u32],
+        weights_batch: &[f32],
         batch: usize,
         opt_cfg: AdamWConfig,
     ) -> (f32, f32) {
         self.zero_grad();
         let (pred, cache) = self.forward_with_cache(copper_batch, cond_batch, batch);
-        let (loss, s11_mae_db, d_pred) = surrogate_loss_and_grad(&pred, target_batch, batch);
+        let (loss, s11_mae_db, d_pred) =
+            surrogate_loss_and_grad_masked(&pred, target_batch, flags_batch, weights_batch, batch);
         let _ = self.backward(&cache, cond_batch, &d_pred, true);
         self.step_count = self.step_count.saturating_add(1);
         let step = self.step_count;
@@ -392,34 +397,89 @@ impl ForwardSurrogate {
         step_adamw(&mut ps, opt_cfg, step);
         (loss, s11_mae_db)
     }
+
+    pub fn train_batch(
+        &mut self,
+        copper_batch: &[f32],
+        cond_batch: &[f32],
+        target_batch: &[f32],
+        batch: usize,
+        opt_cfg: AdamWConfig,
+    ) -> (f32, f32) {
+        let flags = vec![FLAG_HAS_S11 | FLAG_HAS_FARFIELD; batch];
+        let weights = vec![1.0f32; batch];
+        self.train_batch_masked(
+            copper_batch,
+            cond_batch,
+            target_batch,
+            &flags,
+            &weights,
+            batch,
+            opt_cfg,
+        )
+    }
 }
 
 /// Physics-weighted Smooth-L1 loss emphasizing S11 resonance dips and EM scalar accuracy.
 pub fn surrogate_loss_and_grad(pred: &[f32], target: &[f32], batch: usize) -> (f32, f32, Vec<f32>) {
+    let flags = vec![FLAG_HAS_S11 | FLAG_HAS_FARFIELD; batch];
+    let weights = vec![1.0f32; batch];
+    surrogate_loss_and_grad_masked(pred, target, &flags, &weights, batch)
+}
+
+/// Masked multi-task Smooth-L1 loss: external S11-only datasets train the 64-bin S11 spectrum
+/// and `f_res_norm` (index `S11_BINS + 5`), while missing 3D far-field directivity/SLL/F-B
+/// channels (`S11_BINS..S11_BINS+5`) are masked out so the far-field head is never corrupted.
+pub fn surrogate_loss_and_grad_masked(
+    pred: &[f32],
+    target: &[f32],
+    flags_batch: &[u32],
+    weights_batch: &[f32],
+    batch: usize,
+) -> (f32, f32, Vec<f32>) {
     let n = batch * SURR_OUT_DIM;
     debug_assert_eq!(pred.len(), n);
     debug_assert_eq!(target.len(), n);
 
     let mut d_pred = vec![0.0f32; n];
     let mut total_loss = 0.0f64;
+    let mut total_active = 0usize;
     let mut s11_abs_err = 0.0f64;
+    let mut s11_active = 0usize;
     let delta = 0.08f32; // Smooth-L1 transition (~3.2 dB for S11)
     let inv_norm = 1.0 / (batch.max(1) * SURR_OUT_DIM) as f32;
 
     for bi in 0..batch {
         let off = bi * SURR_OUT_DIM;
+        let flags = flags_batch
+            .get(bi)
+            .copied()
+            .unwrap_or(FLAG_HAS_S11 | FLAG_HAS_FARFIELD);
+        let has_s11 = (flags & FLAG_HAS_S11) != 0;
+        let has_ff = (flags & FLAG_HAS_FARFIELD) != 0;
+        let sw = weights_batch.get(bi).copied().unwrap_or(1.0).max(0.05);
+
         for i in 0..SURR_OUT_DIM {
+            let active = if i < S11_BINS || i == S11_BINS + 5 {
+                has_s11
+            } else {
+                has_ff
+            };
+            if !active {
+                continue;
+            }
             let p = pred[off + i];
             let t = target[off + i];
             let diff = p - t;
 
-            // Extra weight on deep resonance bins (S11 < -8 dB -> t < -0.20) and gain/F-B scalars
-            let weight = if i < S11_BINS {
-                s11_abs_err += (diff.abs() * 40.0) as f64;
-                if t < -0.20 { 2.4f32 } else { 1.0f32 }
-            } else {
-                2.0f32
-            };
+            let weight = sw
+                * if i < S11_BINS {
+                    s11_abs_err += (diff.abs() * 40.0) as f64;
+                    s11_active += 1;
+                    if t < -0.20 { 2.4f32 } else { 1.0f32 }
+                } else {
+                    2.0f32
+                };
 
             let ad = diff.abs();
             let (l, g) = if ad <= delta {
@@ -428,12 +488,13 @@ pub fn surrogate_loss_and_grad(pred: &[f32], target: &[f32], batch: usize) -> (f
                 (ad - 0.5 * delta, diff.signum())
             };
             total_loss += (weight * l) as f64;
+            total_active += 1;
             d_pred[off + i] = weight * g * inv_norm;
         }
     }
 
-    let mean_loss = (total_loss / n.max(1) as f64) as f32;
-    let s11_mae_db = (s11_abs_err / (batch.max(1) * S11_BINS) as f64) as f32;
+    let mean_loss = (total_loss / total_active.max(1) as f64) as f32;
+    let s11_mae_db = (s11_abs_err / s11_active.max(1) as f64) as f32;
     (mean_loss, s11_mae_db, d_pred)
 }
 
@@ -635,8 +696,56 @@ impl SurrogateEnsemble {
         )
     }
 
-    /// Train all ensemble members in parallel (each receives a bootstrapped / independently
-    /// shuffled view of the same mini-batch for calibrated epistemic diversity).
+    /// Train all ensemble members in parallel with per-sample label masks & weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_step_masked(
+        &mut self,
+        copper_batch: &[f32],
+        cond_batch: &[f32],
+        target_batch: &[f32],
+        flags_batch: &[u32],
+        weights_batch: &[f32],
+        batch: usize,
+        opt_cfg: AdamWConfig,
+    ) -> (f32, f32) {
+        let stats: Vec<(f32, f32)> = if crate::gpu_ops::gpu_enabled() {
+            self.members
+                .iter_mut()
+                .map(|m| {
+                    m.train_batch_masked(
+                        copper_batch,
+                        cond_batch,
+                        target_batch,
+                        flags_batch,
+                        weights_batch,
+                        batch,
+                        opt_cfg,
+                    )
+                })
+                .collect()
+        } else {
+            self.members
+                .par_iter_mut()
+                .map(|m| {
+                    m.train_batch_masked(
+                        copper_batch,
+                        cond_batch,
+                        target_batch,
+                        flags_batch,
+                        weights_batch,
+                        batch,
+                        opt_cfg,
+                    )
+                })
+                .collect()
+        };
+        let n = stats.len().max(1) as f32;
+        let loss = stats.iter().map(|s| s.0).sum::<f32>() / n;
+        let mae = stats.iter().map(|s| s.1).sum::<f32>() / n;
+        (loss, mae)
+    }
+
+    /// Train all ensemble members in parallel (all labels active, unit weight).
     pub fn train_step(
         &mut self,
         copper_batch: &[f32],
@@ -645,15 +754,17 @@ impl SurrogateEnsemble {
         batch: usize,
         opt_cfg: AdamWConfig,
     ) -> (f32, f32) {
-        let stats: Vec<(f32, f32)> = self
-            .members
-            .par_iter_mut()
-            .map(|m| m.train_batch(copper_batch, cond_batch, target_batch, batch, opt_cfg))
-            .collect();
-        let n = stats.len().max(1) as f32;
-        let loss = stats.iter().map(|s| s.0).sum::<f32>() / n;
-        let mae = stats.iter().map(|s| s.1).sum::<f32>() / n;
-        (loss, mae)
+        let flags = vec![FLAG_HAS_S11 | FLAG_HAS_FARFIELD; batch];
+        let weights = vec![1.0f32; batch];
+        self.train_step_masked(
+            copper_batch,
+            cond_batch,
+            target_batch,
+            &flags,
+            &weights,
+            batch,
+            opt_cfg,
+        )
     }
 }
 

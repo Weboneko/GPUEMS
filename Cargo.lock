@@ -2106,6 +2106,8 @@ dependencies = [
 name = "gpuems-ml"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "cubecl",
  "gpuems-core",
  "gpuems-evo",
  "gpuems-gpu",

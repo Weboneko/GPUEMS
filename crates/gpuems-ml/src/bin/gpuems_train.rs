@@ -21,9 +21,10 @@ use gpuems_core::BackendChoice;
 use gpuems_evo::{FitnessGoal, coarsen_scene, evaluate_scene};
 use gpuems_ml::{
     AdamWConfig, AntennaMlModel, BlobPrecision, COND_DIM, CopperGrid, DEFAULT_GRID_RES,
-    DatasetWriter, FdtdSample, MlLoopbackEngine, MlRng, MlSynthConfig, PlanarAntennaSpec, S11_BINS,
-    SURR_OUT_DIM, SymmetryMode, decode_dimensionless_goal, encode_fdtd_target, load_dataset,
-    sample_generalized_spec,
+    DatasetWriter, FLAG_HAS_FARFIELD, FLAG_HAS_S11, FdtdSample, MlLoopbackEngine, MlRng,
+    MlSynthConfig, PlanarAntennaSpec, S11_BINS, SURR_OUT_DIM, SymmetryMode,
+    decode_dimensionless_goal, encode_fdtd_target, load_dataset, sample_generalized_spec,
+    set_ml_backend,
 };
 use serde::Serialize;
 
@@ -233,14 +234,27 @@ fn main() {
             let out_path = PathBuf::from(
                 get_arg(&args[1..], "--out").unwrap_or("assets/models/antenna_32x32_v1.gpuml"),
             );
-            let mut tracker =
-                StatusTracker::new(status_dir, "CPU/Rayon", DEFAULT_GRID_RES, 0, &out_path);
+            let train_backend =
+                parse_backend(get_arg(&args[1..], "--train-backend").unwrap_or("cuda"));
+            let resolved = set_ml_backend(train_backend);
+            println!(
+                "[gpuems-train] Neural compute backend: CubeCL {}",
+                resolved.label()
+            );
+            let mut tracker = StatusTracker::new(
+                status_dir,
+                &format!("CubeCL {}", resolved.label()),
+                DEFAULT_GRID_RES,
+                0,
+                &out_path,
+            );
             run_train(&args[1..], &mut tracker, 0.0, 100.0);
             tracker.state.phase = "done".into();
             tracker.state.progress_pct = 100.0;
             tracker.state.eta_secs = 0.0;
             tracker.flush();
         }
+        "calibrate" => run_calibrate(&args[1..]),
         "eval" => run_eval(&args[1..], None),
         other => {
             eprintln!("Unknown subcommand '{other}'.");
@@ -259,8 +273,11 @@ fn print_usage() {
          \x20           [--width 1.5] [--ensemble 4] [--data data/generalized_32x32.gpuds]\n\
          \x20           [--out assets/models/antenna_32x32_v1.gpuml] [--status-dir data]\n\
          \x20 generate  --samples N [--res 32] [--backend cuda|wgpu|cpu] [--seed 2026] --out PATH.gpuds\n\
-         \x20 train     --data PATH.gpuds [--epochs 40] [--batch 16] [--lr 1.5e-3] [--width 1.5]\n\
+         \x20 train     --data PATH.gpuds [--data PATH2.gpuds ...] [--resume-model BASE.gpuml]\n\
+         \x20           [--epochs 40] [--batch 16] [--lr 1.5e-3] [--width 1.5] [--native-weight 2.5]\n\
          \x20           [--ensemble 4] [--tandem-epochs 15] [--precision fp16|fp32] --out PATH.gpuml\n\
+         \x20 calibrate --base-model BASE.gpuml --samples N [--backend cuda|wgpu|cpu]\n\
+         \x20           [--extra-data PATH.gpuds ...] [--out assets/models/antenna_32x32_v1.gpuml]\n\
          \x20 eval      --model PATH.gpuml [--freq 5.8] [--eps-r 3.0] [--h-mm 0.76] [--steps 8] [--backend cuda|wgpu|cpu]"
     );
 }
@@ -269,6 +286,13 @@ fn get_arg<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.windows(2)
         .find(|w| w[0] == flag)
         .map(|w| w[1].as_str())
+}
+
+fn get_all_args<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+    args.windows(2)
+        .filter(|w| w[0] == flag)
+        .map(|w| w[1].as_str())
+        .collect()
 }
 
 fn parse_backend(s: &str) -> BackendChoice {
@@ -492,13 +516,14 @@ fn run_generate(args: &[String], tracker: &mut StatusTracker, pct_lo: f64, pct_h
 }
 
 fn run_train(args: &[String], tracker: &mut StatusTracker, pct_lo: f64, pct_hi: f64) {
-    let data_str = args
-        .windows(2)
-        .rev()
-        .find(|w| w[0] == "--data")
-        .map(|w| w[1].as_str())
-        .unwrap_or("data/generalized_32x32.gpuds");
-    let data_path = PathBuf::from(data_str);
+    let mut data_paths: Vec<PathBuf> = get_all_args(args, "--data")
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    if data_paths.is_empty() {
+        data_paths.push(PathBuf::from("data/generalized_32x32.gpuds"));
+    }
+    let resume_path = get_arg(args, "--resume-model").map(PathBuf::from);
     let epochs: usize = get_arg(args, "--epochs")
         .and_then(|s| s.parse().ok())
         .unwrap_or(45);
@@ -511,6 +536,9 @@ fn run_train(args: &[String], tracker: &mut StatusTracker, pct_lo: f64, pct_hi: 
     let lr: f32 = get_arg(args, "--lr")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1.5e-3);
+    let native_weight: f32 = get_arg(args, "--native-weight")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2.5);
     let width: f32 = get_arg(args, "--width")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1.5);
@@ -529,26 +557,88 @@ fn run_train(args: &[String], tracker: &mut StatusTracker, pct_lo: f64, pct_hi: 
         .unwrap_or("assets/models/antenna_32x32_v1.gpuml");
     let out_path = PathBuf::from(out_str);
 
-    let (grid_res, mut samples) = load_dataset(&data_path).expect("load dataset");
+    // Load and balance multiple .gpuds sources cleanly
+    let mut grid_res = DEFAULT_GRID_RES;
+    let mut source_buckets: Vec<(String, Vec<FdtdSample>)> = Vec::new();
+    for p in &data_paths {
+        if !p.is_file() {
+            eprintln!("[gpuems-train] Skipping missing dataset: {}", p.display());
+            continue;
+        }
+        let (res, mut ds) = load_dataset(p).unwrap_or_else(|e| panic!("load {}: {e}", p.display()));
+        grid_res = res;
+        for s in &mut ds {
+            if s.is_native_fdtd() {
+                s.sample_weight *= native_weight;
+            }
+        }
+        println!(
+            "[gpuems-train] Loaded {} ({} samples, {res}x{res})",
+            p.display(),
+            ds.len()
+        );
+        source_buckets.push((p.display().to_string(), ds));
+    }
+
+    let mut samples: Vec<FdtdSample> = Vec::new();
+    let max_bucket = source_buckets
+        .iter()
+        .map(|(_, v)| v.len())
+        .max()
+        .unwrap_or(1);
+    let target_per_bucket = max_bucket.min(3500);
+    let mut rng = MlRng::from_seed(777);
+    for (name, mut bucket) in source_buckets {
+        if bucket.is_empty() {
+            continue;
+        }
+        let orig = bucket.len();
+        if orig < target_per_bucket && orig >= 16 {
+            let copies = (target_per_bucket / orig).clamp(1, 3);
+            let mut expanded = Vec::with_capacity(orig * copies);
+            for _ in 0..copies {
+                expanded.extend(bucket.iter().cloned());
+            }
+            println!(
+                "[gpuems-train] Balanced source {name}: {orig} -> {} samples ({copies}x)",
+                expanded.len()
+            );
+            samples.extend(expanded);
+        } else {
+            rng.shuffle(&mut bucket);
+            samples.extend(bucket);
+        }
+    }
     assert!(
         samples.len() >= 10,
-        "dataset needs at least 10 samples (found {})",
+        "datasets need at least 10 total samples (found {})",
         samples.len()
     );
 
-    let mut rng = MlRng::from_seed(777);
     rng.shuffle(&mut samples);
-    let n_val = (samples.len() / 10).max(2);
+    let n_val = (samples.len() / 10).clamp(4, 400);
     let n_train = samples.len() - n_val;
     let (train_set, val_set) = samples.split_at(n_train);
 
-    let mut model = AntennaMlModel::new_fresh(
-        format!("gpuems_generalized_{grid_res}x{grid_res}_v1"),
-        grid_res,
-        ensemble_size,
-        width,
-        2026,
-    );
+    let mut model = if let Some(rp) = &resume_path {
+        let mut m = AntennaMlModel::load_blob(rp).expect("load --resume-model");
+        println!(
+            "[gpuems-train] Resuming fine-tuning from {} ({:.2}M params, prev {} samples)",
+            rp.display(),
+            m.total_params() as f64 / 1e6,
+            m.header.trained_samples
+        );
+        m.header.name = format!("gpuems_generalized_{grid_res}x{grid_res}_v1");
+        m
+    } else {
+        AntennaMlModel::new_fresh(
+            format!("gpuems_generalized_{grid_res}x{grid_res}_v1"),
+            grid_res,
+            ensemble_size,
+            width,
+            2026,
+        )
+    };
 
     tracker.state.phase = "training_surrogate".into();
     tracker.state.total_params = model.total_params();
@@ -580,6 +670,9 @@ fn run_train(args: &[String], tracker: &mut StatusTracker, pct_lo: f64, pct_hi: 
     let mut last_val_gain = 0.0f32;
     let total_eps = (epochs + tandem_epochs).max(1) as f64;
 
+    let mut last_flush = Instant::now();
+    let total_batches = n_train.div_ceil(batch_size).max(1);
+
     for ep in 0..epochs {
         rng.shuffle(&mut order);
         let cos_mult = 0.08
@@ -593,22 +686,62 @@ fn run_train(args: &[String], tracker: &mut StatusTracker, pct_lo: f64, pct_hi: 
         let mut ep_mae = 0.0f32;
         let mut steps = 0usize;
 
-        for chunk in order.chunks(batch_size) {
+        for (bi, chunk) in order.chunks(batch_size).enumerate() {
             let bs = chunk.len();
             let mut copper_b = Vec::with_capacity(bs * hw);
             let mut cond_b = Vec::with_capacity(bs * COND_DIM);
             let mut targ_b = Vec::with_capacity(bs * SURR_OUT_DIM);
+            let mut flags_b = Vec::with_capacity(bs);
+            let mut weights_b = Vec::with_capacity(bs);
             for &idx in chunk {
-                copper_b.extend_from_slice(&train_set[idx].unpack_copper_f32());
-                cond_b.extend_from_slice(&train_set[idx].cond);
-                targ_b.extend_from_slice(&train_set[idx].target);
+                let s = &train_set[idx];
+                copper_b.extend_from_slice(&s.unpack_copper_f32());
+                cond_b.extend_from_slice(&s.cond);
+                targ_b.extend_from_slice(&s.target);
+                flags_b.push(s.label_flags);
+                weights_b.push(s.sample_weight);
             }
             let (l, m) = model
                 .surrogate
-                .train_step(&copper_b, &cond_b, &targ_b, bs, opt);
+                .train_step_masked(&copper_b, &cond_b, &targ_b, &flags_b, &weights_b, bs, opt);
             ep_loss += l;
             ep_mae += m;
             steps += 1;
+
+            // Stream live batch-level progress to training_status.html every ~1.5 seconds
+            if last_flush.elapsed().as_secs_f64() >= 1.5 {
+                let frac_ep = ep as f64 + (bi + 1) as f64 / total_batches as f64;
+                let elapsed = t0.elapsed().as_secs_f64().max(0.1);
+                let samp_done_total = (ep * n_train) + ((bi + 1) * batch_size).min(n_train);
+                tracker.state.samples_per_sec = samp_done_total as f64 / elapsed;
+                tracker.state.progress_pct = pct_lo + (pct_hi - pct_lo) * (frac_ep / total_eps);
+                tracker.state.eta_secs =
+                    (elapsed / frac_ep.max(1e-4)) * (total_eps - frac_ep).max(0.0);
+                tracker.state.status_message = format!(
+                    "Surrogate Ep {}/{epochs} | Batch {}/{total_batches} | Loss {:.4} | Train S11 MAE {:.2} dB ({:.0} samp/s)",
+                    ep + 1,
+                    bi + 1,
+                    ep_loss / steps as f32,
+                    ep_mae / steps as f32,
+                    tracker.state.samples_per_sec
+                );
+                if let Some(&first_idx) = chunk.first() {
+                    let s = &train_set[first_idx];
+                    let g = CopperGrid::unpack_bits(grid_res, &s.copper_bits);
+                    tracker.state.latest_sample = Some(SampleSnapshot {
+                        f0_ghz: 0.0,
+                        eps_r: (s.cond[3] as f64) * 10.0 + 1.0,
+                        h_mm: 0.0,
+                        s11_db: (s.target[..S11_BINS].iter().copied().fold(0.0f32, f32::min) * 40.0)
+                            as f64,
+                        gain_dbi: (s.target[S11_BINS] * 20.0) as f64,
+                        fitness: s.fitness as f64,
+                        copper_bits_str: copper_bits_string(&g),
+                    });
+                }
+                tracker.flush();
+                last_flush = Instant::now();
+            }
         }
 
         let train_loss = ep_loss / steps.max(1) as f32;
@@ -681,7 +814,13 @@ fn run_train(args: &[String], tracker: &mut StatusTracker, pct_lo: f64, pct_hi: 
         let mut tandem_fit_sum = 0.0f32;
         let mut n_steps = 0usize;
 
-        for chunk in elite_indices.chunks(batch_size.min(8)) {
+        let t_bs = if gpuems_ml::active_ml_backend() == BackendChoice::Cpu {
+            batch_size.min(8)
+        } else {
+            batch_size.min(64)
+        };
+        let total_t_batches = elite_indices.len().div_ceil(t_bs).max(1);
+        for (bi, chunk) in elite_indices.chunks(t_bs).enumerate() {
             let bs = chunk.len();
             let mut cond_b = Vec::with_capacity(bs * COND_DIM);
             let mut cop_b = Vec::with_capacity(bs * hw);
@@ -713,6 +852,23 @@ fn run_train(args: &[String], tracker: &mut StatusTracker, pct_lo: f64, pct_hi: 
             bce_sum += bce;
             tandem_fit_sum += tfit;
             n_steps += 1;
+
+            if last_flush.elapsed().as_secs_f64() >= 1.5 {
+                let frac_ep = epochs as f64 + ep as f64 + (bi + 1) as f64 / total_t_batches as f64;
+                let elapsed = t0.elapsed().as_secs_f64().max(0.1);
+                tracker.state.progress_pct = pct_lo + (pct_hi - pct_lo) * (frac_ep / total_eps);
+                tracker.state.eta_secs =
+                    (elapsed / frac_ep.max(1e-4)) * (total_eps - frac_ep).max(0.0);
+                tracker.state.status_message = format!(
+                    "Tandem Generator Ep {}/{tandem_epochs} | Batch {}/{total_t_batches} | BCE {:.4} | Pred RF Fit {:.2}",
+                    ep + 1,
+                    bi + 1,
+                    bce_sum / n_steps as f32,
+                    tandem_fit_sum / n_steps as f32
+                );
+                tracker.flush();
+                last_flush = Instant::now();
+            }
         }
         let bce = bce_sum / n_steps.max(1) as f32;
         let tfit = tandem_fit_sum / n_steps.max(1) as f32;
@@ -773,18 +929,170 @@ fn eval_surrogate_val(model: &AntennaMlModel, val_set: &[FdtdSample]) -> (f32, f
     }
     let pred = model.surrogate.predict(&copper_b, &cond_b, n);
     let mut s11_err = 0.0f64;
+    let mut s11_cnt = 0usize;
     let mut gain_err = 0.0f64;
+    let mut gain_cnt = 0usize;
     for (bi, s) in val_set.iter().enumerate() {
         let off = bi * SURR_OUT_DIM;
-        for k in 0..S11_BINS {
-            s11_err += ((pred.mean[off + k] - s.target[k]).abs() * 40.0) as f64;
+        if (s.label_flags & FLAG_HAS_S11) != 0 {
+            for k in 0..S11_BINS {
+                s11_err += ((pred.mean[off + k] - s.target[k]).abs() * 40.0) as f64;
+                s11_cnt += 1;
+            }
         }
-        gain_err += ((pred.mean[off + S11_BINS] - s.target[S11_BINS]).abs() * 20.0) as f64;
+        if (s.label_flags & FLAG_HAS_FARFIELD) != 0 {
+            gain_err += ((pred.mean[off + S11_BINS] - s.target[S11_BINS]).abs() * 20.0) as f64;
+            gain_cnt += 1;
+        }
     }
     (
-        (s11_err / (n * S11_BINS).max(1) as f64) as f32,
-        (gain_err / n.max(1) as f64) as f32,
+        (s11_err / s11_cnt.max(1) as f64) as f32,
+        if gain_cnt > 0 {
+            (gain_err / gain_cnt as f64) as f32
+        } else {
+            0.0
+        },
     )
+}
+
+/// Stage B: Use a pre-trained `.gpuml` base model to propose active-learning calibration antennas
+/// directly in GPUEMS's native CUDA/WGPU FDTD solver (no blind gambling), then fine-tune the
+/// model blob on the native FDTD+NF2FF ground truth!
+fn run_calibrate(args: &[String]) {
+    let base_model_path =
+        PathBuf::from(get_arg(args, "--base-model").unwrap_or("assets/models/base_external.gpuml"));
+    let samples: usize = get_arg(args, "--samples")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(250);
+    let backend = parse_backend(get_arg(args, "--backend").unwrap_or("cuda"));
+    let out_blob =
+        PathBuf::from(get_arg(args, "--out").unwrap_or("assets/models/antenna_32x32_v1.gpuml"));
+    let cal_ds_path =
+        PathBuf::from(get_arg(args, "--cal-data").unwrap_or("data/native_calibration_32x32.gpuds"));
+    let status_dir = PathBuf::from(get_arg(args, "--status-dir").unwrap_or("data"));
+
+    let mut cfg = MlSynthConfig {
+        backend,
+        model_blob_path: Some(base_model_path.clone()),
+        proposal_pool: 10,
+        refine_steps: 10,
+        ..MlSynthConfig::default()
+    };
+    let (mut eng, note) = MlLoopbackEngine::from_config(&cfg);
+    println!("[gpuems-calibrate] {note}");
+
+    let grid_res = eng.model.header.grid_res;
+    let mut tracker = StatusTracker::new(status_dir, backend.label(), grid_res, samples, &out_blob);
+    tracker.state.phase = "calibrating_fdtd".into();
+    tracker.state.total_params = eng.model.total_params();
+    tracker.push_log("CAL 0", "calibrate", note);
+    tracker.flush();
+
+    let mut writer = DatasetWriter::create(&cal_ds_path, grid_res).expect("create cal dataset");
+    let mut rng = MlRng::from_seed(9001);
+    let cancel = AtomicBool::new(false);
+    let t_start = Instant::now();
+    let mut best_fit = f64::NEG_INFINITY;
+
+    for i in 0..samples {
+        let (spec, goal) = sample_generalized_spec(&mut rng, grid_res);
+        cfg.spec = spec.clone();
+        cfg.goal = goal.clone();
+
+        let props = eng.propose_instant(&spec, &goal, 6, 8, 0.30);
+        let prop = &props[0];
+        let eval = match gpuems_lua::eval_scene_named(&prop.luau_source, "cal_gen.luau") {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let coarse = coarsen_scene(&eval.scene, 1.35, 9_000, -25.0);
+        let res = match evaluate_scene(
+            &coarse,
+            backend,
+            &goal,
+            prop.copper_grid.perimeter_roughness(),
+            false,
+            &cancel,
+        ) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+
+        let cond = spec.encode_condition(&goal);
+        let target = encode_fdtd_target(&goal, res.sparam.as_ref(), &res.metrics);
+        let sample = FdtdSample::new(&prop.copper_grid, cond, target, res.metrics.fitness as f32);
+        writer.append(&sample).expect("append cal sample");
+
+        let done = i + 1;
+        let elapsed = t_start.elapsed().as_secs_f64();
+        let rate = done as f64 / elapsed.max(1e-3);
+        let snap = SampleSnapshot {
+            f0_ghz: spec.f0_ghz,
+            eps_r: spec.eps_r,
+            h_mm: spec.h_mm,
+            s11_db: res.metrics.best_s11_db,
+            gain_dbi: res.metrics.target_dbi,
+            fitness: res.metrics.fitness,
+            copper_bits_str: copper_bits_string(&prop.copper_grid),
+        };
+        if res.metrics.fitness > best_fit {
+            best_fit = res.metrics.fitness;
+            tracker.state.best_sample = Some(snap.clone());
+        }
+        tracker.state.latest_sample = Some(snap);
+        tracker.state.samples_done = done;
+        tracker.state.samples_per_sec = rate;
+        tracker.state.progress_pct = 75.0 * (done as f64 / samples.max(1) as f64);
+        tracker.state.eta_secs = (samples - done) as f64 / rate.max(1e-6);
+        tracker.state.status_message = format!(
+            "Stage B Calibration {done}/{samples} | f0={:.2}G | S11={:.2} dB | D={:.2} dBi",
+            spec.f0_ghz, res.metrics.best_s11_db, res.metrics.target_dbi
+        );
+        if done % 10 == 0 || done == samples {
+            let line = format!(
+                "f0={:.2}G er={:.1} | S11={:.2} dB | D={:.2} dBi | Fit={:.1} | {:.2} samp/s",
+                spec.f0_ghz,
+                spec.eps_r,
+                res.metrics.best_s11_db,
+                res.metrics.target_dbi,
+                res.metrics.fitness,
+                rate
+            );
+            println!("  [Cal {done:>4}/{samples}] {line}");
+            tracker.push_log(format!("Cal {done}/{samples}"), "calibrate", line);
+        }
+        tracker.flush();
+    }
+    writer.flush().expect("flush cal dataset");
+
+    let mut ft_args: Vec<String> = vec![
+        "--resume-model".into(),
+        base_model_path.display().to_string(),
+        "--data".into(),
+        cal_ds_path.display().to_string(),
+        "--epochs".into(),
+        "25".into(),
+        "--tandem-epochs".into(),
+        "10".into(),
+        "--lr".into(),
+        "6e-4".into(),
+        "--native-weight".into(),
+        "3.0".into(),
+        "--out".into(),
+        out_blob.display().to_string(),
+    ];
+    for extra in get_all_args(args, "--extra-data") {
+        ft_args.push("--data".into());
+        ft_args.push(extra.to_owned());
+    }
+    // Ensure GPU neural compute is active during Stage B fine-tuning when requested
+    let train_backend = parse_backend(get_arg(args, "--train-backend").unwrap_or("cuda"));
+    let _ = set_ml_backend(train_backend);
+    run_train(&ft_args, &mut tracker, 75.0, 100.0);
+    tracker.state.phase = "done".into();
+    tracker.state.progress_pct = 100.0;
+    tracker.state.eta_secs = 0.0;
+    tracker.flush();
 }
 
 fn run_eval(args: &[String], mut tracker: Option<&mut StatusTracker>) {

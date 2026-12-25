@@ -12,15 +12,18 @@
 
 pub mod blob;
 pub mod generator;
+pub mod gpu_ops;
 pub mod loopback;
 pub mod nn;
 pub mod physics;
 pub mod surrogate;
 
 pub use blob::{
-    AntennaMlModel, BlobPrecision, DatasetWriter, FdtdSample, ModelBlobHeader, load_dataset,
+    AntennaMlModel, BlobPrecision, DatasetWriter, FLAG_HAS_FARFIELD, FLAG_HAS_S11,
+    FLAG_IS_NATIVE_FDTD, FdtdSample, ModelBlobHeader, load_dataset,
 };
 pub use generator::{TandemGenerator, refine_logits_with_surrogate};
+pub use gpu_ops::{active_ml_backend, set_ml_backend};
 pub use loopback::{
     MlCandidateRecord, MlIterationStats, MlLoopbackEngine, MlProposal, MlSynthConfig,
     update_ml_hall_of_fame,

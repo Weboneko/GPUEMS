@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["cuda", "wgpu"]
+cuda = ["dep:cubecl", "cubecl/cuda"]
+wgpu = ["dep:cubecl", "cubecl/wgpu"]
+hip = ["dep:cubecl", "cubecl/hip"]
+
 [dependencies]
 gpuems-core = { path = "../gpuems-core" }
 gpuems-lua = { path = "../gpuems-lua" }
@@ -11,6 +17,8 @@ gpuems-gpu = { path = "../gpuems-gpu" }
 gpuems-openems = { path = "../gpuems-openems" }
 gpuems-evo = { path = "../gpuems-evo" }
 rayon.workspace = true
+bytemuck.workspace = true
+cubecl = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
