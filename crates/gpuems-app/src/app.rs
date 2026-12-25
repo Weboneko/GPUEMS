@@ -11,12 +11,14 @@ use crate::editor::LuauEditor;
 use crate::plots::SParamPlotView;
 use crate::theme::{ACCENT, BG, BORDER, OK, TEXT, TEXT_MUTED, accent_button, apply_theme};
 use crate::viewport::{FieldSliceGpuState, FieldViewport};
+use crate::viewport3d::{Scene3DGpuState, Viewport3D};
 use crate::worker::{SolverWorker, WorkerCmd, WorkerEvent};
 use gpuems_openems::SParamMatrix;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewTab {
     Slice2D,
+    View3D,
     SParams,
 }
 
@@ -30,6 +32,7 @@ pub struct GpuemsApp {
 
     editor: LuauEditor,
     viewport: FieldViewport,
+    viewport3d: Viewport3D,
     sparam_plot: SParamPlotView,
     sparam_matrix: Option<SParamMatrix>,
     console: ConsolePanel,
@@ -45,15 +48,15 @@ impl GpuemsApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_theme(&cc.egui_ctx);
 
-        // Register custom wgpu field-slice colormap pipeline in egui_wgpu resources.
+        // Register custom wgpu 2D field-slice and 3D scene pipelines in egui_wgpu resources.
         if let Some(render_state) = &cc.wgpu_render_state {
             let gpu_state =
                 FieldSliceGpuState::new(&render_state.device, render_state.target_format);
-            render_state
-                .renderer
-                .write()
-                .callback_resources
-                .insert(gpu_state);
+            let scene3d_state =
+                Scene3DGpuState::new(&render_state.device, render_state.target_format);
+            let mut renderer = render_state.renderer.write();
+            renderer.callback_resources.insert(gpu_state);
+            renderer.callback_resources.insert(scene3d_state);
         }
 
         let initial_preset = PRESETS[0];
@@ -78,6 +81,7 @@ impl GpuemsApp {
                 format!("{}.luau", initial_preset.id),
             ),
             viewport: FieldViewport::default(),
+            viewport3d: Viewport3D::default(),
             sparam_plot: SParamPlotView::default(),
             sparam_matrix: None,
             console,
@@ -272,6 +276,7 @@ impl GpuemsApp {
                 } => {
                     self.viewport
                         .set_scene_metadata(scene.grid.clone(), primitives);
+                    self.viewport3d.set_scene(&scene);
                     self.active_scene = Some(*scene);
                     self.backend_info = Some(info);
                     self.dt_ps = dt * 1e12;
@@ -498,6 +503,15 @@ impl eframe::App for GpuemsApp {
                                     }
                                     if accent_button(
                                         ui,
+                                        "3D VIEW",
+                                        self.preview_tab == PreviewTab::View3D,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.preview_tab = PreviewTab::View3D;
+                                    }
+                                    if accent_button(
+                                        ui,
                                         "S-PARAMS / SMITH",
                                         self.preview_tab == PreviewTab::SParams,
                                     )
@@ -517,6 +531,26 @@ impl eframe::App for GpuemsApp {
                         match self.preview_tab {
                             PreviewTab::Slice2D => {
                                 if self.viewport.ui(ui) {
+                                    self.worker.send(WorkerCmd::SetSlice {
+                                        plane: self.viewport.plane,
+                                        index: self.viewport.slice_index,
+                                        quantity: self.viewport.quantity,
+                                    });
+                                }
+                            }
+                            PreviewTab::View3D => {
+                                let changed = self.viewport3d.ui(
+                                    ui,
+                                    &mut self.viewport.plane,
+                                    &mut self.viewport.slice_index,
+                                    &mut self.viewport.quantity,
+                                    self.viewport.colormap,
+                                    self.viewport.log_scale,
+                                    self.viewport.db_floor,
+                                    self.viewport.peak_display_scale,
+                                    self.viewport.slice_data.as_ref(),
+                                );
+                                if changed {
                                     self.worker.send(WorkerCmd::SetSlice {
                                         plane: self.viewport.plane,
                                         index: self.viewport.slice_index,

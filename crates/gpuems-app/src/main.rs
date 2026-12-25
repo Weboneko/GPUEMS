@@ -6,6 +6,7 @@ mod editor;
 mod plots;
 mod theme;
 mod viewport;
+mod viewport3d;
 mod worker;
 
 use eframe::egui;
