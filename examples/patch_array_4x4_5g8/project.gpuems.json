@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "name": "5.8 GHz 4x4 Patch Array (Mas Full Antenna)",
-  "description": "Full 2-substrate back-to-back 4x4 microstrip patch array combining the Mas 0.76 mm Teflon manager-tree feed (bottom) with 16 probe-fed 18.27x14.64 mm patches (top) and 5.8 GHz NF2FF.",
+  "name": "5.8 GHz 4x4 Patch Array (Mas Single-Layer)",
+  "description": "Single top-copper-layer 4x4 inset-fed microstrip patch array on 0.76 mm Teflon (er=3.0): Mas 1-to-16 corporate feed + 16 co-polarized 18.27x14.64 mm patches on F.Cu, solid ground on B.Cu, no vias or middle layer.",
   "entry_script": "scene.luau",
   "schematic_file": "schematic.json",
   "parts_dir": "parts",
@@ -10,14 +10,14 @@
     "5.8 GHz",
     "4x4 Array",
     "Patch Antenna",
-    "Far-Field",
+    "Single-Layer",
     "Teflon 0.76mm"
   ],
   "variants": [
     {
-      "label": "Full 4x4 Stacked Patch Array",
+      "label": "Full 4x4 Single-Layer Patch Array",
       "script": "scene.luau",
-      "description": "Back-to-back 0.76 mm Teflon stack: Mas 1-to-16 feed on bottom, shared ground with 16 antipads, 16 probe vias, and 16 co-polarized patches on top."
+      "description": "Single 0.76 mm Teflon substrate: Mas 1-to-16 feed + 16 inset-fed 18.27x14.64 mm patches merged on one top copper layer (F.Cu), solid B.Cu ground."
     },
     {
       "label": "Single 5.8 GHz Inset Patch Element",

@@ -639,17 +639,17 @@ assert(os.execute == nil, "os.execute must not exist in Luau sandbox")
 
     #[test]
     fn patch_array_4x4_5g8_project_compiles_both_variants() {
-        // Full 4x4 back-to-back stacked patch array (coarse test mesh for fast CI voxelization)
+        // Full 4x4 single-layer coplanar patch array (coarse test mesh for fast CI voxelization)
         let full_src = include_str!("../../../examples/patch_array_4x4_5g8/scene.luau").replace(
-            "local FEATURE_MM: number = 0.40",
+            "local FEATURE_MM: number = 0.35",
             "local FEATURE_MM: number = 1.00",
         );
         let full = eval_scene_named(&full_src, "patch_array_4x4")
             .expect("4x4 patch array Luau should evaluate cleanly");
         assert_eq!(full.scene.ports.len(), 1);
         assert!(full.scene.nf2ff.is_some());
-        // teflon + ground + 125 feed segs + 16 antipads + 16 vias + 16 patches = 175 primitives
-        assert_eq!(full.scene.primitives.len(), 175);
+        // teflon + ground + 125 feed segs + 16*4 inset patch boxes = 191 primitives
+        assert_eq!(full.scene.primitives.len(), 191);
         let full_compiled = CompiledScene::compile(&full.scene).unwrap();
         assert!(full_compiled.dt > 0.0);
 
