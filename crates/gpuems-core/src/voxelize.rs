@@ -246,7 +246,8 @@ pub struct CompiledProbe {
     pub component: FieldComponent,
 }
 
-/// Compiled lumped port with line-voltage sampling cells.
+/// Compiled lumped port with electric line-voltage cells (`V = -sum E*dl`) and
+/// Ampère magnetic-loop edges (`I = sum H*dl`) for true power-wave S-parameter extraction.
 #[derive(Debug, Clone)]
 pub struct CompiledPort {
     pub id: u32,
@@ -254,6 +255,7 @@ pub struct CompiledPort {
     pub axis: Axis,
     pub excite: bool,
     pub voltage_cells: Vec<(u32, f32)>,
+    pub current_edges: Vec<(u32, FieldComponent, f32)>,
 }
 
 /// Ready-to-run compiled FDTD simulation grid & tables (shared by CPU and CubeCL backends).
@@ -407,6 +409,9 @@ impl CompiledScene {
         let dx_p = grid.dx_primal();
         let dy_p = grid.dy_primal();
         let dz_p = grid.dz_primal();
+        let dx_d = grid.dx_dual();
+        let dy_d = grid.dy_dual();
+        let dz_d = grid.dz_dual();
         let mut ports = Vec::with_capacity(scene.ports.len());
         for port in &scene.ports {
             let (ix0, ix1) = grid.range_x(port.start[0], port.stop[0]);
@@ -496,12 +501,126 @@ impl CompiledScene {
                 }
             }
 
+            // Build closed Ampère magnetic loop I = curl(H)*dA around the port midpoint.
+            let mut current_edges = Vec::new();
+            match port.axis {
+                Axis::Z => {
+                    let km = (iz0 + iz_end) / 2;
+                    #[allow(clippy::needless_range_loop)]
+                    for j in iy0..=iy_end {
+                        for i in ix0..=ix_end {
+                            if i < nx - 1 {
+                                current_edges.push((
+                                    grid.idx(i, j, km) as u32,
+                                    FieldComponent::Hy,
+                                    dy_d[j],
+                                ));
+                            }
+                            if i >= 1 {
+                                current_edges.push((
+                                    grid.idx(i - 1, j, km) as u32,
+                                    FieldComponent::Hy,
+                                    -dy_d[j],
+                                ));
+                            }
+                            if j < ny - 1 {
+                                current_edges.push((
+                                    grid.idx(i, j, km) as u32,
+                                    FieldComponent::Hx,
+                                    -dx_d[i],
+                                ));
+                            }
+                            if j >= 1 {
+                                current_edges.push((
+                                    grid.idx(i, j - 1, km) as u32,
+                                    FieldComponent::Hx,
+                                    dx_d[i],
+                                ));
+                            }
+                        }
+                    }
+                }
+                Axis::X => {
+                    let im = (ix0 + ix_end) / 2;
+                    #[allow(clippy::needless_range_loop)]
+                    for k in iz0..=iz_end {
+                        for j in iy0..=iy_end {
+                            if j < ny - 1 {
+                                current_edges.push((
+                                    grid.idx(im, j, k) as u32,
+                                    FieldComponent::Hz,
+                                    dz_d[k],
+                                ));
+                            }
+                            if j >= 1 {
+                                current_edges.push((
+                                    grid.idx(im, j - 1, k) as u32,
+                                    FieldComponent::Hz,
+                                    -dz_d[k],
+                                ));
+                            }
+                            if k < nz - 1 {
+                                current_edges.push((
+                                    grid.idx(im, j, k) as u32,
+                                    FieldComponent::Hy,
+                                    -dy_d[j],
+                                ));
+                            }
+                            if k >= 1 {
+                                current_edges.push((
+                                    grid.idx(im, j, k - 1) as u32,
+                                    FieldComponent::Hy,
+                                    dy_d[j],
+                                ));
+                            }
+                        }
+                    }
+                }
+                Axis::Y => {
+                    let jm = (iy0 + iy_end) / 2;
+                    #[allow(clippy::needless_range_loop)]
+                    for k in iz0..=iz_end {
+                        for i in ix0..=ix_end {
+                            if k < nz - 1 {
+                                current_edges.push((
+                                    grid.idx(i, jm, k) as u32,
+                                    FieldComponent::Hx,
+                                    dx_d[i],
+                                ));
+                            }
+                            if k >= 1 {
+                                current_edges.push((
+                                    grid.idx(i, jm, k - 1) as u32,
+                                    FieldComponent::Hx,
+                                    -dx_d[i],
+                                ));
+                            }
+                            if i < nx - 1 {
+                                current_edges.push((
+                                    grid.idx(i, jm, k) as u32,
+                                    FieldComponent::Hz,
+                                    -dz_d[k],
+                                ));
+                            }
+                            if i >= 1 {
+                                current_edges.push((
+                                    grid.idx(i - 1, jm, k) as u32,
+                                    FieldComponent::Hz,
+                                    dz_d[k],
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
             ports.push(CompiledPort {
                 id: port.id,
                 resistance: port.resistance,
                 axis: port.axis,
                 excite: port.excite,
                 voltage_cells,
+                current_edges,
             });
         }
 

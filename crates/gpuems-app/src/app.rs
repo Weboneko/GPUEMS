@@ -8,9 +8,17 @@ use gpuems_lua::{PRESETS, eval_scene_named};
 
 use crate::console::{ConsolePanel, LogLevel};
 use crate::editor::LuauEditor;
+use crate::plots::SParamPlotView;
 use crate::theme::{ACCENT, BG, BORDER, OK, TEXT, TEXT_MUTED, accent_button, apply_theme};
 use crate::viewport::{FieldSliceGpuState, FieldViewport};
 use crate::worker::{SolverWorker, WorkerCmd, WorkerEvent};
+use gpuems_openems::SParamMatrix;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewTab {
+    Slice2D,
+    SParams,
+}
 
 pub struct GpuemsApp {
     project: ProjectFile,
@@ -18,9 +26,12 @@ pub struct GpuemsApp {
     selected_preset: usize,
     backend: BackendChoice,
     running: bool,
+    preview_tab: PreviewTab,
 
     editor: LuauEditor,
     viewport: FieldViewport,
+    sparam_plot: SParamPlotView,
+    sparam_matrix: Option<SParamMatrix>,
     console: ConsolePanel,
     worker: SolverWorker,
 
@@ -61,11 +72,14 @@ impl GpuemsApp {
             selected_preset: 0,
             backend: BackendChoice::Cuda,
             running: false,
+            preview_tab: PreviewTab::Slice2D,
             editor: LuauEditor::new(
                 initial_preset.source.to_owned(),
                 format!("{}.luau", initial_preset.id),
             ),
             viewport: FieldViewport::default(),
+            sparam_plot: SParamPlotView::default(),
+            sparam_matrix: None,
             console,
             worker,
             active_scene: None,
@@ -209,6 +223,27 @@ impl GpuemsApp {
         }
     }
 
+    fn export_snp(&mut self) {
+        let Some(scene) = &self.active_scene else {
+            self.console.push(
+                LogLevel::Warn,
+                "Compile a scene before exporting Touchstone .sNp.",
+            );
+            return;
+        };
+        let n_ports = scene.ports.len().max(1);
+        let ext = format!("s{n_ports}p");
+        let default_name = format!("sparam.{ext}");
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("Touchstone S-Parameters", &[ext.as_str(), "s2p", "s1p"])
+            .save_file()
+        else {
+            return;
+        };
+        self.worker.send(WorkerCmd::ExportSnp(path));
+    }
+
     fn export_vtr(&mut self) {
         if self.active_scene.is_none() {
             self.console
@@ -241,6 +276,7 @@ impl GpuemsApp {
                     self.backend_info = Some(info);
                     self.dt_ps = dt * 1e12;
                     self.last_stats = None;
+                    self.sparam_matrix = None;
                     self.running = auto_run;
                 }
                 WorkerEvent::Frame { stats, slice } => {
@@ -249,6 +285,9 @@ impl GpuemsApp {
                 }
                 WorkerEvent::SliceOnly(slice) => {
                     self.viewport.update_slice(slice);
+                }
+                WorkerEvent::SParamsReady(mat) => {
+                    self.sparam_matrix = Some(mat);
                 }
                 WorkerEvent::Log(lvl, msg) => {
                     self.console.push(lvl, msg);
@@ -336,6 +375,15 @@ impl GpuemsApp {
 
                     ui.separator();
 
+                    if accent_button(ui, "SWEEP PORTS", false).clicked() {
+                        self.running = true;
+                        self.worker.send(WorkerCmd::SweepAllPorts {
+                            backend: self.backend,
+                        });
+                    }
+                    if accent_button(ui, "EXPORT .sNp", false).clicked() {
+                        self.export_snp();
+                    }
                     if accent_button(ui, "EXPORT CSX", false).clicked() {
                         self.export_csx_xml();
                     }
@@ -431,12 +479,58 @@ impl eframe::App for GpuemsApp {
                 egui::CentralPanel::default()
                     .frame(Frame::new().fill(BG).inner_margin(Margin::ZERO))
                     .show(ui, |ui| {
-                        if self.viewport.ui(ui) {
-                            self.worker.send(WorkerCmd::SetSlice {
-                                plane: self.viewport.plane,
-                                index: self.viewport.slice_index,
-                                quantity: self.viewport.quantity,
+                        // Preview tab switcher strip
+                        Frame::new()
+                            .fill(BG)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(CornerRadius::ZERO)
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if accent_button(
+                                        ui,
+                                        "2D SLICE",
+                                        self.preview_tab == PreviewTab::Slice2D,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.preview_tab = PreviewTab::Slice2D;
+                                    }
+                                    if accent_button(
+                                        ui,
+                                        "S-PARAMS / SMITH",
+                                        self.preview_tab == PreviewTab::SParams,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.preview_tab = PreviewTab::SParams;
+                                        self.worker.send(WorkerCmd::ComputeSParams);
+                                    }
+                                    if self.preview_tab == PreviewTab::SParams
+                                        && accent_button(ui, "REFRESH S(f)", false).clicked()
+                                    {
+                                        self.worker.send(WorkerCmd::ComputeSParams);
+                                    }
+                                });
                             });
+
+                        match self.preview_tab {
+                            PreviewTab::Slice2D => {
+                                if self.viewport.ui(ui) {
+                                    self.worker.send(WorkerCmd::SetSlice {
+                                        plane: self.viewport.plane,
+                                        index: self.viewport.slice_index,
+                                        quantity: self.viewport.quantity,
+                                    });
+                                }
+                            }
+                            PreviewTab::SParams => {
+                                self.sparam_plot.ui(
+                                    ui,
+                                    self.sparam_matrix.as_ref(),
+                                    "3D EM S-PARAMETERS",
+                                );
+                            }
                         }
                     });
             });

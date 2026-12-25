@@ -102,7 +102,9 @@ impl CpuBackend {
             .map(|p| PortHistory {
                 id: p.id,
                 resistance: p.resistance,
+                excite: p.excite,
                 voltage: Vec::with_capacity(scene.sim.max_steps.min(4096)),
+                current: Vec::with_capacity(scene.sim.max_steps.min(4096)),
             })
             .collect();
 
@@ -708,7 +710,19 @@ impl CpuBackend {
                 };
                 v_sum -= e * dl;
             }
+            let mut i_sum = 0.0f32;
+            for &(cell_idx, comp, dl) in &port_spec.current_edges {
+                let idx = cell_idx as usize;
+                let h = match comp {
+                    FieldComponent::Hx => self.hx[idx],
+                    FieldComponent::Hy => self.hy[idx],
+                    FieldComponent::Hz => self.hz[idx],
+                    _ => 0.0,
+                };
+                i_sum += h * dl;
+            }
             port_hist.voltage.push(v_sum);
+            port_hist.current.push(i_sum);
         }
     }
 
@@ -913,6 +927,7 @@ impl SolverBackend for CpuBackend {
         }
         for p in &mut self.ports {
             p.voltage.clear();
+            p.current.clear();
         }
         Ok(())
     }

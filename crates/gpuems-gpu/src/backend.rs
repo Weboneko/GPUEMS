@@ -40,12 +40,14 @@ pub struct ProbeHistory {
     pub samples: Vec<f32>,
 }
 
-/// Recorded time-domain voltage waveform for a lumped port.
+/// Recorded time-domain voltage `V(t)` and magnetic-loop current `I(t)` waveforms for a lumped port.
 #[derive(Debug, Clone)]
 pub struct PortHistory {
     pub id: u32,
     pub resistance: f64,
+    pub excite: bool,
     pub voltage: Vec<f32>,
+    pub current: Vec<f32>,
 }
 
 /// Portable FDTD solver backend interface (implemented by CPU ref and CubeCL CUDA/WGPU/HIP).

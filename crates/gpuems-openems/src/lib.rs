@@ -12,7 +12,7 @@ pub mod vtk;
 pub use csx_xml::{export_csx_xml, scene_to_csx_xml};
 pub use error::{OpenEmsError, OpenEmsResult};
 pub use runner::{find_binary, run_openems_cli};
-pub use touchstone::{FrequencySweep, compute_s1p_string, export_s1p};
+pub use touchstone::{FrequencySweep, PortWaveform, SParamMatrix, compute_s1p_string, export_s1p};
 pub use vtk::export_e_field_vtr;
 
 #[cfg(test)]
@@ -91,5 +91,32 @@ mod tests {
             .filter(|l| !l.starts_with('!') && !l.starts_with('#'))
             .collect();
         assert_eq!(data_lines.len(), 11);
+    }
+
+    #[test]
+    fn touchstone_s2p_and_s5p_formatting_valid() {
+        let mut s2 = SParamMatrix::empty(2, 50.0, vec![1e9, 2e9]);
+        s2.set(0, 0, 0, (-0.1, 0.05));
+        s2.set(0, 1, 0, (0.9, -0.1));
+        assert_eq!(s2.file_extension(), "s2p");
+        let txt = s2.to_touchstone_string();
+        assert!(txt.contains("# GHZ S RI R 50.00"));
+        let rows: Vec<_> = txt
+            .lines()
+            .filter(|l| !l.starts_with('!') && !l.starts_with('#'))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        // 2-port line has 1 freq + 8 numbers = 9 tokens
+        assert_eq!(rows[0].split_whitespace().count(), 9);
+
+        let s5 = SParamMatrix::empty(5, 50.0, vec![5.8e9]);
+        assert_eq!(s5.file_extension(), "s5p");
+        let txt5 = s5.to_touchstone_string();
+        // 5 ports => each of 5 rows wraps after 4 pairs => 10 data lines per frequency
+        let rows5: Vec<_> = txt5
+            .lines()
+            .filter(|l| !l.starts_with('!') && !l.starts_with('#'))
+            .collect();
+        assert_eq!(rows5.len(), 10);
     }
 }

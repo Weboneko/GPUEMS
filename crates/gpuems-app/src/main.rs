@@ -3,6 +3,7 @@
 mod app;
 mod console;
 mod editor;
+mod plots;
 mod theme;
 mod viewport;
 mod worker;

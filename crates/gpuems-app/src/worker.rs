@@ -5,9 +5,11 @@ use std::time::Duration;
 
 use eframe::egui;
 use gpuems_core::{
-    BackendChoice, CompiledScene, FieldQuantity, PrimitiveSpec, SceneSpec, SlicePlane,
+    BackendChoice, CompiledScene, ExcitationSpec, FieldQuantity, PrimitiveSpec, SceneSpec,
+    SlicePlane,
 };
 use gpuems_gpu::{BackendInfo, FieldSlice2D, SolverBackend, StepStats, create_backend};
+use gpuems_openems::{FrequencySweep, PortWaveform, SParamMatrix};
 
 use crate::console::LogLevel;
 
@@ -26,6 +28,11 @@ pub enum WorkerCmd {
         index: usize,
         quantity: FieldQuantity,
     },
+    ComputeSParams,
+    SweepAllPorts {
+        backend: BackendChoice,
+    },
+    ExportSnp(PathBuf),
     ExportVtr(PathBuf),
     Shutdown,
 }
@@ -44,6 +51,7 @@ pub enum WorkerEvent {
         slice: FieldSlice2D,
     },
     SliceOnly(FieldSlice2D),
+    SParamsReady(SParamMatrix),
     Log(LogLevel, String),
     Finished,
 }
@@ -89,9 +97,62 @@ impl Drop for SolverWorker {
     }
 }
 
+fn infer_sweep(scene: &SceneSpec) -> FrequencySweep {
+    let r0 = scene.ports.first().map_or(50.0, |p| p.resistance.max(1.0));
+    match scene.excitation {
+        ExcitationSpec::Gaussian { f0, fc } => {
+            let f_lo = (f0 - fc).max(1e6);
+            let f_hi = (f0 + fc).max(f_lo + 1e7);
+            FrequencySweep {
+                f_start_hz: f_lo,
+                f_stop_hz: f_hi,
+                num_points: 201,
+                r0,
+            }
+        }
+        ExcitationSpec::Sinusoid { f0 } => FrequencySweep {
+            f_start_hz: (f0 * 0.5).max(1e6),
+            f_stop_hz: (f0 * 1.5).max(1e7),
+            num_points: 201,
+            r0,
+        },
+        ExcitationSpec::Dirac => FrequencySweep {
+            f_start_hz: 1e8,
+            f_stop_hz: 10e9,
+            num_points: 201,
+            r0,
+        },
+    }
+}
+
+fn extract_sparam_matrix(solver: &dyn SolverBackend, scene: &SceneSpec) -> Option<SParamMatrix> {
+    let histories = solver.port_histories();
+    if histories.is_empty() {
+        return None;
+    }
+    let excited_col = histories.iter().position(|p| p.excite).unwrap_or(0);
+    let waveforms: Vec<PortWaveform<'_>> = histories
+        .iter()
+        .map(|h| PortWaveform {
+            id: h.id,
+            resistance: h.resistance,
+            voltage: &h.voltage,
+            current: &h.current,
+        })
+        .collect();
+    let sweep = infer_sweep(scene);
+    Some(SParamMatrix::from_single_excitation(
+        &waveforms,
+        excited_col,
+        solver.dt(),
+        sweep,
+    ))
+}
+
 fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egui::Context) {
     let mut solver: Option<Box<dyn SolverBackend>> = None;
     let mut active_scene: Option<SceneSpec> = None;
+    let mut cached_sparam: Option<SParamMatrix> = None;
     let mut running = false;
     let mut plane = SlicePlane::Xz;
     let mut slice_index = 0usize;
@@ -104,7 +165,6 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
     };
 
     loop {
-        // Drain pending commands (blocking briefly when idle to use 0% CPU).
         let first_cmd = if running && solver.is_some() {
             cmd_rx.try_recv().ok()
         } else {
@@ -138,6 +198,7 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
                 }
                 WorkerCmd::Reset => {
                     running = false;
+                    cached_sparam = None;
                     if let Some(s) = &mut solver {
                         if let Err(e) = s.reset() {
                             emit(WorkerEvent::Log(
@@ -169,6 +230,7 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
                     auto_run,
                 } => {
                     running = false;
+                    cached_sparam = None;
                     match CompiledScene::compile(&scene) {
                         Ok(compiled) => {
                             let dt = compiled.dt;
@@ -245,6 +307,170 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
                         }
                     }
                 }
+                WorkerCmd::ComputeSParams => {
+                    if let (Some(s), Some(sc)) = (&solver, &active_scene) {
+                        if let Some(mat) = extract_sparam_matrix(s.as_ref(), sc) {
+                            cached_sparam = Some(mat.clone());
+                            emit(WorkerEvent::SParamsReady(mat));
+                        } else {
+                            emit(WorkerEvent::Log(
+                                LogLevel::Warn,
+                                "No lumped ports in active scene to compute S-parameters.".into(),
+                            ));
+                        }
+                    }
+                }
+                WorkerCmd::SweepAllPorts { backend } => {
+                    running = false;
+                    let Some(base_scene) = active_scene.clone() else {
+                        continue;
+                    };
+                    let n_ports = base_scene.ports.len();
+                    if n_ports == 0 {
+                        emit(WorkerEvent::Log(
+                            LogLevel::Warn,
+                            "No lumped ports defined for multi-port sweep.".into(),
+                        ));
+                        continue;
+                    }
+                    let sweep = infer_sweep(&base_scene);
+                    let df = (sweep.f_stop_hz - sweep.f_start_hz) / (sweep.num_points - 1) as f64;
+                    let freqs: Vec<f64> = (0..sweep.num_points)
+                        .map(|i| sweep.f_start_hz + df * i as f64)
+                        .collect();
+                    let mut full_mat = SParamMatrix::empty(n_ports, sweep.r0, freqs);
+
+                    emit(WorkerEvent::Log(
+                        LogLevel::Info,
+                        format!(
+                            "Starting full {n_ports}-port excitation sweep on {}...",
+                            backend.label()
+                        ),
+                    ));
+
+                    let mut aborted = false;
+                    for col in 0..n_ports {
+                        let mut sc_col = base_scene.clone();
+                        for (idx, p) in sc_col.ports.iter_mut().enumerate() {
+                            p.excite = idx == col;
+                            if idx == col && p.amplitude == 0.0 {
+                                p.amplitude = 1.0;
+                            }
+                        }
+                        match CompiledScene::compile(&sc_col)
+                            .map_err(|e| e.to_string())
+                            .and_then(|c| create_backend(backend, c).map_err(|e| e.to_string()))
+                        {
+                            Ok(mut col_solver) => {
+                                let step_chunk = if backend == BackendChoice::Cpu {
+                                    16
+                                } else {
+                                    64
+                                };
+                                loop {
+                                    match col_solver.step_batch(step_chunk) {
+                                        Ok(st) => {
+                                            if let Ok(sl) =
+                                                col_solver.read_slice(plane, slice_index, quantity)
+                                            {
+                                                emit(WorkerEvent::Frame {
+                                                    stats: st,
+                                                    slice: sl,
+                                                });
+                                            }
+                                            if st.converged {
+                                                emit(WorkerEvent::Log(
+                                                    LogLevel::Perf,
+                                                    format!(
+                                                        "Port {}/{n_ports} converged at step {} ({:.1} MC/s)",
+                                                        col + 1,
+                                                        st.step,
+                                                        st.mcells_per_sec
+                                                    ),
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            emit(WorkerEvent::Log(
+                                                LogLevel::Error,
+                                                format!("Port {} sweep failed: {e}", col + 1),
+                                            ));
+                                            aborted = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if aborted {
+                                    break;
+                                }
+                                let histories = col_solver.port_histories();
+                                let wfs: Vec<PortWaveform<'_>> = histories
+                                    .iter()
+                                    .map(|h| PortWaveform {
+                                        id: h.id,
+                                        resistance: h.resistance,
+                                        voltage: &h.voltage,
+                                        current: &h.current,
+                                    })
+                                    .collect();
+                                full_mat.fill_column_from_waveforms(&wfs, col, col_solver.dt());
+                                emit(WorkerEvent::SParamsReady(full_mat.clone()));
+                            }
+                            Err(e) => {
+                                emit(WorkerEvent::Log(
+                                    LogLevel::Error,
+                                    format!("Sweep init failed for port {}: {e}", col + 1),
+                                ));
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if !aborted {
+                        cached_sparam = Some(full_mat.clone());
+                        emit(WorkerEvent::SParamsReady(full_mat));
+                        emit(WorkerEvent::Log(
+                            LogLevel::Info,
+                            format!(
+                                "Completed full {n_ports}x{n_ports} S-matrix sweep — ready to export .s{n_ports}p!"
+                            ),
+                        ));
+                    }
+                    emit(WorkerEvent::Finished);
+                }
+                WorkerCmd::ExportSnp(path) => {
+                    let mat_opt = cached_sparam.clone().or_else(|| {
+                        if let (Some(s), Some(sc)) = (&solver, &active_scene) {
+                            extract_sparam_matrix(s.as_ref(), sc)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(mat) = mat_opt {
+                        match mat.export_file(&path) {
+                            Ok(()) => emit(WorkerEvent::Log(
+                                LogLevel::Info,
+                                format!(
+                                    "Exported {}-port Touchstone -> {}",
+                                    mat.num_ports,
+                                    path.display()
+                                ),
+                            )),
+                            Err(e) => emit(WorkerEvent::Log(
+                                LogLevel::Error,
+                                format!("Touchstone export failed: {e}"),
+                            )),
+                        }
+                    } else {
+                        emit(WorkerEvent::Log(
+                            LogLevel::Warn,
+                            "No port waveforms recorded yet — run simulation before exporting .sNp."
+                                .into(),
+                        ));
+                    }
+                }
                 WorkerCmd::ExportVtr(path) => {
                     if let (Some(s), Some(sc)) = (&solver, &active_scene) {
                         match s.read_full_e_field() {
@@ -275,7 +501,6 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
             }
         }
 
-        // Advance simulation if running or single-stepped
         if let Some(s) = &mut solver {
             let steps_to_run = if step_once {
                 1
@@ -297,6 +522,12 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
                         }
                         if stats.converged {
                             running = false;
+                            if let Some(sc) = &active_scene
+                                && let Some(mat) = extract_sparam_matrix(s.as_ref(), sc)
+                            {
+                                cached_sparam = Some(mat.clone());
+                                emit(WorkerEvent::SParamsReady(mat));
+                            }
                             emit(WorkerEvent::Log(
                                 LogLevel::Perf,
                                 format!(

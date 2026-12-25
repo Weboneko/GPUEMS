@@ -1,0 +1,350 @@
+use eframe::egui::{
+    self, Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, Stroke, Vec2,
+};
+use gpuems_openems::SParamMatrix;
+
+use crate::theme::{ACCENT, BG, BG_DARK, BORDER, OK, TEXT, TEXT_MUTED};
+
+const TRACE_COLORS: &[Color32] = &[
+    ACCENT,                              // #ffab40 (S11)
+    Color32::from_rgb(0x4f, 0xc3, 0xf7), // cyan (S21)
+    OK,                                  // green (S31)
+    Color32::from_rgb(0xce, 0x93, 0xd8), // purple (S41)
+    Color32::from_rgb(0xff, 0x8a, 0x65), // coral
+    Color32::from_rgb(0xff, 0xf1, 0x76), // yellow
+    Color32::from_rgb(0x80, 0xcb, 0xc4), // teal
+    Color32::from_rgb(0xf4, 0x8f, 0xb1), // pink
+];
+
+/// Interactive Cartesian S-Parameter dB + Smith Chart viewer (reused by 3D EM & Schematic Fast Preview).
+pub struct SParamPlotView {
+    pub excited_col: usize,
+    pub min_db: f32,
+    pub max_db: f32,
+    pub show_smith: bool,
+    pub max_traces: usize,
+}
+
+impl Default for SParamPlotView {
+    fn default() -> Self {
+        Self {
+            excited_col: 0,
+            min_db: -50.0,
+            max_db: 0.0,
+            show_smith: true,
+            max_traces: 8,
+        }
+    }
+}
+
+impl SParamPlotView {
+    pub fn ui(&mut self, ui: &mut egui::Ui, matrix: Option<&SParamMatrix>, title: &str) {
+        Frame::new()
+            .fill(BG)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::ZERO)
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(title).color(ACCENT));
+                    if let Some(m) = matrix {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "{} ports | {:.2}-{:.2} GHz ({} pts)",
+                                m.num_ports,
+                                m.freqs_hz.first().copied().unwrap_or(0.0) * 1e-9,
+                                m.freqs_hz.last().copied().unwrap_or(0.0) * 1e-9,
+                                m.freqs_hz.len(),
+                            ))
+                            .color(TEXT_MUTED)
+                            .small(),
+                        );
+                        if m.num_ports > 1 {
+                            ui.separator();
+                            let col = self.excited_col.min(m.num_ports - 1);
+                            self.excited_col = col;
+                            egui::ComboBox::from_id_salt(format!("sparam_col_{title}"))
+                                .selected_text(format!("SRC P{}", col + 1))
+                                .width(78.0)
+                                .show_ui(ui, |ui| {
+                                    for c in 0..m.num_ports {
+                                        ui.selectable_value(
+                                            &mut self.excited_col,
+                                            c,
+                                            format!("SRC P{}", c + 1),
+                                        );
+                                    }
+                                });
+                        }
+                        ui.checkbox(&mut self.show_smith, "SMITH");
+                    }
+                });
+            });
+
+        Frame::new()
+            .fill(BG_DARK)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::ZERO)
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                let Some(m) = matrix else {
+                    let avail = ui.available_size().max(Vec2::splat(80.0));
+                    let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "NO S-PARAMETERS YET — RUN A SIMULATION WITH LUMPED PORTS",
+                        egui::FontId::monospace(12.0),
+                        TEXT_MUTED,
+                    );
+                    return;
+                };
+
+                let avail = ui.available_size().max(Vec2::new(200.0, 140.0));
+                if self.show_smith && avail.x > 460.0 {
+                    let smith_w = (avail.x * 0.38).clamp(180.0, 340.0);
+                    let cart_w = (avail.x - smith_w - 8.0).max(160.0);
+                    ui.horizontal_top(|ui| {
+                        self.paint_cartesian(ui, m, Vec2::new(cart_w, avail.y));
+                        self.paint_smith(ui, m, Vec2::new(smith_w, avail.y));
+                    });
+                } else {
+                    self.paint_cartesian(ui, m, avail);
+                }
+            });
+    }
+
+    fn paint_cartesian(&self, ui: &mut egui::Ui, m: &SParamMatrix, size: Vec2) {
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let p = ui.painter().with_clip_rect(rect);
+
+        let pad_l = 48.0;
+        let pad_r = 12.0;
+        let pad_t = 22.0;
+        let pad_b = 26.0;
+        let plot = Rect::from_min_max(
+            rect.min + Vec2::new(pad_l, pad_t),
+            rect.max - Vec2::new(pad_r, pad_b),
+        );
+        if !plot.is_positive() {
+            return;
+        }
+
+        p.rect_filled(
+            plot,
+            CornerRadius::ZERO,
+            Color32::from_rgb(0x14, 0x14, 0x14),
+        );
+        p.rect_stroke(
+            plot,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, BORDER),
+            egui::StrokeKind::Outside,
+        );
+
+        let f0 = m.freqs_hz.first().copied().unwrap_or(0.0);
+        let f1 = m.freqs_hz.last().copied().unwrap_or(1.0).max(f0 + 1.0);
+        let db_min = self.min_db as f64;
+        let db_max = self.max_db as f64;
+
+        // Horizontal dB grid lines
+        let grid_stroke = Stroke::new(1.0, Color32::from_rgb(0x28, 0x28, 0x28));
+        for step in 0..=5 {
+            let frac = step as f32 / 5.0;
+            let y = plot.top() + frac * plot.height();
+            let db = db_max - (db_max - db_min) * frac as f64;
+            p.line_segment(
+                [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+                grid_stroke,
+            );
+            p.text(
+                Pos2::new(plot.left() - 6.0, y),
+                egui::Align2::RIGHT_CENTER,
+                format!("{db:>3.0}"),
+                egui::FontId::monospace(10.5),
+                TEXT_MUTED,
+            );
+        }
+
+        // Vertical frequency grid lines
+        for step in 0..=5 {
+            let frac = step as f32 / 5.0;
+            let x = plot.left() + frac * plot.width();
+            let f_ghz = (f0 + (f1 - f0) * frac as f64) * 1e-9;
+            p.line_segment(
+                [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+                grid_stroke,
+            );
+            p.text(
+                Pos2::new(x, plot.bottom() + 4.0),
+                egui::Align2::CENTER_TOP,
+                format!("{f_ghz:.2}G"),
+                egui::FontId::monospace(10.5),
+                TEXT_MUTED,
+            );
+        }
+
+        let col = self.excited_col.min(m.num_ports.saturating_sub(1));
+        let trace_count = m.num_ports.min(self.max_traces);
+        let mut legend_x = plot.left() + 4.0;
+
+        for row in 0..trace_count {
+            let color = TRACE_COLORS[row % TRACE_COLORS.len()];
+            let mut pts = Vec::with_capacity(m.freqs_hz.len());
+            for (fi, &f) in m.freqs_hz.iter().enumerate() {
+                let db = m.mag_db(fi, row, col).clamp(db_min, db_max);
+                let nx = ((f - f0) / (f1 - f0)) as f32;
+                let ny = ((db_max - db) / (db_max - db_min)) as f32;
+                pts.push(Pos2::new(
+                    plot.left() + nx * plot.width(),
+                    plot.top() + ny * plot.height(),
+                ));
+            }
+            if pts.len() >= 2 {
+                p.add(egui::Shape::line(pts, Stroke::new(1.6, color)));
+            }
+            let lbl = format!("S{},{}", row + 1, col + 1);
+            p.text(
+                Pos2::new(legend_x, rect.top() + 10.0),
+                egui::Align2::LEFT_CENTER,
+                &lbl,
+                egui::FontId::monospace(10.5),
+                color,
+            );
+            legend_x += 46.0;
+        }
+
+        // Interactive hover cursor readout
+        if let Some(pos) = resp.hover_pos()
+            && plot.contains(pos)
+            && !m.freqs_hz.is_empty()
+        {
+            let frac = ((pos.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
+            let fi =
+                ((frac * (m.freqs_hz.len() - 1) as f32).round() as usize).min(m.freqs_hz.len() - 1);
+            let fx =
+                plot.left() + (fi as f32 / (m.freqs_hz.len() - 1).max(1) as f32) * plot.width();
+            p.line_segment(
+                [Pos2::new(fx, plot.top()), Pos2::new(fx, plot.bottom())],
+                Stroke::new(1.0, ACCENT),
+            );
+            let f_ghz = m.freqs_hz[fi] * 1e-9;
+            let s11_db = m.mag_db(fi, col, col);
+            let mut readout = format!("f={f_ghz:.3} GHz | S{},{}={s11_db:.1} dB", col + 1, col + 1);
+            if m.num_ports > 1 {
+                let other = usize::from(col == 0);
+                let s21_db = m.mag_db(fi, other, col);
+                readout.push_str(&format!(" | S{},{}={s21_db:.1} dB", other + 1, col + 1));
+            }
+            p.text(
+                Pos2::new(plot.right() - 4.0, rect.top() + 10.0),
+                egui::Align2::RIGHT_CENTER,
+                readout,
+                egui::FontId::monospace(10.5),
+                TEXT,
+            );
+        }
+    }
+
+    fn paint_smith(&self, ui: &mut egui::Ui, m: &SParamMatrix, size: Vec2) {
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let p = ui.painter().with_clip_rect(rect);
+
+        let r_max = (rect.width().min(rect.height()) * 0.5 - 18.0).max(24.0);
+        let c = rect.center() + Vec2::new(0.0, 4.0);
+
+        p.text(
+            Pos2::new(rect.left() + 4.0, rect.top() + 10.0),
+            egui::Align2::LEFT_CENTER,
+            format!("SMITH S{},{}", self.excited_col + 1, self.excited_col + 1),
+            egui::FontId::monospace(10.5),
+            ACCENT,
+        );
+
+        let grid_s = Stroke::new(1.0, Color32::from_rgb(0x30, 0x30, 0x30));
+        // Outer unit circle + real axis
+        p.circle_filled(c, r_max, Color32::from_rgb(0x14, 0x14, 0x14));
+        p.circle_stroke(c, r_max, Stroke::new(1.0, BORDER));
+        p.line_segment(
+            [Pos2::new(c.x - r_max, c.y), Pos2::new(c.x + r_max, c.y)],
+            grid_s,
+        );
+
+        // Constant-resistance circles: center (r/(1+r), 0), radius 1/(1+r)
+        for &r in &[0.2f32, 0.5, 1.0, 2.0, 5.0] {
+            let cx = c.x + (r / (1.0 + r)) * r_max;
+            let rad = (1.0 / (1.0 + r)) * r_max;
+            p.circle_stroke(Pos2::new(cx, c.y), rad, grid_s);
+        }
+
+        // Constant-reactance arcs: center (1, 1/x), radius |1/x|, clipped to unit circle
+        for &x in &[-2.0f32, -1.0, -0.5, 0.5, 1.0, 2.0] {
+            let mut arc_pts = Vec::with_capacity(40);
+            for s in 0..=40 {
+                let r = (s as f32 / 40.0).powi(2) * 20.0;
+                // Gamma = (r + jx - 1) / (r + jx + 1)
+                let dr = r + 1.0;
+                let den = dr * dr + x * x;
+                let gr = (r * r - 1.0 + x * x) / den;
+                let gi = (2.0 * x) / den;
+                arc_pts.push(Pos2::new(c.x + gr * r_max, c.y - gi * r_max));
+            }
+            p.add(egui::Shape::line(arc_pts, grid_s));
+        }
+
+        // Plot reflection coefficient S_{col, col}
+        let col = self.excited_col.min(m.num_ports.saturating_sub(1));
+        let mut curve = Vec::with_capacity(m.freqs_hz.len());
+        for fi in 0..m.freqs_hz.len() {
+            let (re, im) = m.get(fi, col, col);
+            let mag = (re * re + im * im).sqrt();
+            let (re_c, im_c) = if mag > 1.05 {
+                (re / mag * 1.05, im / mag * 1.05)
+            } else {
+                (re, im)
+            };
+            curve.push(Pos2::new(
+                c.x + re_c as f32 * r_max,
+                c.y - im_c as f32 * r_max,
+            ));
+        }
+        if curve.len() >= 2 {
+            p.add(egui::Shape::line(curve.clone(), Stroke::new(1.8, ACCENT)));
+            p.circle_filled(curve[0], 3.0, OK);
+            p.circle_filled(*curve.last().unwrap(), 3.0, Color32::WHITE);
+        }
+
+        // Hover impedance readout
+        if let Some(hp) = resp.hover_pos()
+            && !curve.is_empty()
+        {
+            let mut best_i = 0;
+            let mut best_d = f32::INFINITY;
+            for (i, &pt) in curve.iter().enumerate() {
+                let d = pt.distance_sq(hp);
+                if d < best_d {
+                    best_d = d;
+                    best_i = i;
+                }
+            }
+            if best_d < 400.0 {
+                let (gr, gi) = m.get(best_i, col, col);
+                // z = (1 + Gamma) / (1 - Gamma)
+                let dr = 1.0 - gr;
+                let di = -gi;
+                let den = (dr * dr + di * di).max(1e-12);
+                let zr = ((1.0 + gr) * dr + gi * di) / den * m.r0;
+                let zi = (gi * dr - (1.0 + gr) * di) / den * m.r0;
+                p.circle_stroke(curve[best_i], 4.5, Stroke::new(1.5, Color32::WHITE));
+                p.text(
+                    Pos2::new(rect.center().x, rect.bottom() - 8.0),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:.2}G: Z={zr:.1}{zi:+.1}j", m.freqs_hz[best_i] * 1e-9),
+                    egui::FontId::monospace(10.0),
+                    TEXT,
+                );
+            }
+        }
+    }
+}

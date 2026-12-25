@@ -762,7 +762,10 @@ pub struct CubeClBackend<R: Runtime> {
     src_meta: Handle,
     src_weights: Handle,
 
-    // On-GPU probe recorder
+    // On-GPU unified probe + port V/I recorder (downloaded once per batch)
+    sample_count: usize,
+    port_v_ranges: Vec<(usize, usize)>,
+    port_i_ranges: Vec<(usize, usize)>,
     probe_meta: Handle,
     probe_scratch: Handle,
     probe_scratch_cap: usize,
@@ -909,17 +912,42 @@ impl<R: Runtime> CubeClBackend<R> {
         let src_meta = client.create_from_slice(bytemuck::cast_slice(&s_meta));
         let src_weights = client.create_from_slice(bytemuck::cast_slice(&s_weights));
 
-        // Build probe metadata buffer
-        let mut p_meta = Vec::with_capacity(scene.probes.len().max(1) * 2);
+        // Build unified on-GPU sample table: [probes | port voltage cells | port current edges]
+        let mut p_meta = Vec::new();
         for p in &scene.probes {
             p_meta.push(p.cell_idx);
             p_meta.push(comp_to_u32(p.component));
         }
+        let mut port_v_ranges = Vec::with_capacity(scene.ports.len());
+        let mut port_i_ranges = Vec::with_capacity(scene.ports.len());
+        for port in &scene.ports {
+            let v_start = p_meta.len() / 2;
+            let e_comp = match port.axis {
+                gpuems_core::Axis::X => 0u32,
+                gpuems_core::Axis::Y => 1u32,
+                gpuems_core::Axis::Z => 2u32,
+            };
+            for &(cell_idx, _) in &port.voltage_cells {
+                p_meta.push(cell_idx);
+                p_meta.push(e_comp);
+            }
+            let v_end = p_meta.len() / 2;
+            port_v_ranges.push((v_start, v_end));
+
+            let i_start = v_end;
+            for &(cell_idx, comp, _) in &port.current_edges {
+                p_meta.push(cell_idx);
+                p_meta.push(comp_to_u32(comp));
+            }
+            let i_end = p_meta.len() / 2;
+            port_i_ranges.push((i_start, i_end));
+        }
+        let sample_count = p_meta.len() / 2;
         if p_meta.is_empty() {
             p_meta.extend_from_slice(&[0u32, 0u32]);
         }
         let probe_meta = client.create_from_slice(bytemuck::cast_slice(&p_meta));
-        let probe_scratch_cap = scene.probes.len().max(1) * 256;
+        let probe_scratch_cap = sample_count.max(1) * 64;
         let probe_scratch = client.empty(probe_scratch_cap * std::mem::size_of::<f32>());
 
         let energy_groups = padded_len.div_ceil(256).clamp(1, 1024);
@@ -940,7 +968,9 @@ impl<R: Runtime> CubeClBackend<R> {
             .map(|p| PortHistory {
                 id: p.id,
                 resistance: p.resistance,
+                excite: p.excite,
                 voltage: Vec::with_capacity(scene.sim.max_steps.min(4096)),
+                current: Vec::with_capacity(scene.sim.max_steps.min(4096)),
             })
             .collect();
 
@@ -975,6 +1005,9 @@ impl<R: Runtime> CubeClBackend<R> {
             src_cells,
             src_meta,
             src_weights,
+            sample_count,
+            port_v_ranges,
+            port_i_ranges,
             probe_meta,
             probe_scratch,
             probe_scratch_cap,
@@ -1090,12 +1123,12 @@ impl<R: Runtime> CubeClBackend<R> {
                 );
             }
 
-            // 6. On-GPU probe recording (zero host sync!)
-            let num_probes = self.scene.probes.len();
-            if num_probes > 0 {
+            // 6. On-GPU unified probe + port V/I recording (zero host sync!)
+            let num_samples = self.sample_count;
+            if num_samples > 0 {
                 record_probes_kernel::launch_unchecked::<R>(
                     &self.client,
-                    CubeCount::Static((num_probes as u32).div_ceil(64), 1, 1),
+                    CubeCount::Static((num_samples as u32).div_ceil(64), 1, 1),
                     CubeDim::new_1d(64),
                     ArrayArg::from_raw_parts(self.ex.clone(), len),
                     ArrayArg::from_raw_parts(self.ey.clone(), len),
@@ -1103,9 +1136,9 @@ impl<R: Runtime> CubeClBackend<R> {
                     ArrayArg::from_raw_parts(self.hx.clone(), len),
                     ArrayArg::from_raw_parts(self.hy.clone(), len),
                     ArrayArg::from_raw_parts(self.hz.clone(), len),
-                    ArrayArg::from_raw_parts(self.probe_meta.clone(), num_probes * 2),
+                    ArrayArg::from_raw_parts(self.probe_meta.clone(), num_samples * 2),
                     ArrayArg::from_raw_parts(self.probe_scratch.clone(), self.probe_scratch_cap),
-                    num_probes as u32,
+                    num_samples as u32,
                     batch_step as u32,
                 );
             }
@@ -1368,9 +1401,9 @@ impl<R: Runtime> SolverBackend for CubeClBackend<R> {
     }
 
     fn step_batch(&mut self, steps: usize) -> SolverResult<StepStats> {
-        let num_probes = self.scene.probes.len();
-        if num_probes > 0 && steps * num_probes > self.probe_scratch_cap {
-            self.probe_scratch_cap = steps * num_probes;
+        let num_samples = self.sample_count;
+        if num_samples > 0 && steps * num_samples > self.probe_scratch_cap {
+            self.probe_scratch_cap = steps * num_samples;
             self.probe_scratch = self
                 .client
                 .empty(self.probe_scratch_cap * std::mem::size_of::<f32>());
@@ -1391,17 +1424,41 @@ impl<R: Runtime> SolverBackend for CubeClBackend<R> {
         let mcells_per_sec =
             (self.scene.grid.cell_count() as f64 * steps as f64) / (elapsed * 1.0e6);
 
-        // Drain probe ring buffer from GPU once per batch.
-        if num_probes > 0 && steps > 0 {
+        // Drain unified probe + port V/I ring buffer from GPU once per batch.
+        if num_samples > 0 && steps > 0 {
             let bytes = self
                 .client
                 .read_one(self.probe_scratch.clone())
                 .map_err(|e| SolverError::Gpu(format!("{e:?}")))?;
             let all: &[f32] = bytemuck::cast_slice(&bytes);
             for b_step in 0..steps {
-                let base = b_step * num_probes;
+                let base = b_step * num_samples;
                 for (p, hist) in self.probes.iter_mut().enumerate() {
                     hist.samples.push(all[base + p]);
+                }
+                for (pi, (port_spec, port_hist)) in self
+                    .scene
+                    .ports
+                    .iter()
+                    .zip(self.ports.iter_mut())
+                    .enumerate()
+                {
+                    let (vs, ve) = self.port_v_ranges[pi];
+                    let mut v_sum = 0.0f32;
+                    for (local_idx, &(_, dl)) in port_spec.voltage_cells.iter().enumerate() {
+                        if vs + local_idx < ve {
+                            v_sum -= all[base + vs + local_idx] * dl;
+                        }
+                    }
+                    let (is, ie) = self.port_i_ranges[pi];
+                    let mut i_sum = 0.0f32;
+                    for (local_idx, &(_, _, dl)) in port_spec.current_edges.iter().enumerate() {
+                        if is + local_idx < ie {
+                            i_sum += all[base + is + local_idx] * dl;
+                        }
+                    }
+                    port_hist.voltage.push(v_sum);
+                    port_hist.current.push(i_sum);
                 }
             }
         }
@@ -1593,6 +1650,7 @@ impl<R: Runtime> SolverBackend for CubeClBackend<R> {
         }
         for p in &mut self.ports {
             p.voltage.clear();
+            p.current.clear();
         }
         Ok(())
     }
