@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/gpuems-core",
     "crates/gpuems-lua",
+    "crates/gpuems-gpu",
 ]
 
 [workspace.package]
