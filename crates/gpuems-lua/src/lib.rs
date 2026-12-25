@@ -3,6 +3,7 @@
 pub mod error;
 pub mod presets;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use gpuems_core::{
@@ -11,15 +12,28 @@ use gpuems_core::{
     SourceSpec,
 };
 use mlua::{Lua, Result as LuaResult, Table, Value};
+use serde::{Deserialize, Serialize};
 
 pub use error::ScriptError;
 pub use presets::{PRESETS, ScenePreset};
+
+/// Tunable continuous parameter declared in a Luau script via `ems.param(name, default, opts)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParamDecl {
+    pub name: String,
+    pub default: f64,
+    pub min: f64,
+    pub max: f64,
+    pub step: Option<f64>,
+    pub unit: String,
+}
 
 /// Output of evaluating a Luau scene script.
 #[derive(Debug, Clone)]
 pub struct EvalOutput {
     pub scene: SceneSpec,
     pub logs: Vec<String>,
+    pub params: Vec<ParamDecl>,
 }
 
 struct BuilderState {
@@ -36,6 +50,8 @@ struct BuilderState {
     nf2ff: Option<Nf2ffSpec>,
     sim: SimSettings,
     logs: Vec<String>,
+    params: Vec<ParamDecl>,
+    overrides: HashMap<String, f64>,
 }
 
 impl Default for BuilderState {
@@ -57,6 +73,8 @@ impl Default for BuilderState {
             nf2ff: None,
             sim: SimSettings::default(),
             logs: Vec::new(),
+            params: Vec::new(),
+            overrides: HashMap::new(),
         }
     }
 }
@@ -68,8 +86,20 @@ pub fn eval_scene(source: &str) -> Result<EvalOutput, ScriptError> {
 
 /// Evaluate a Luau script with a custom chunk name for line-numbered diagnostics.
 pub fn eval_scene_named(source: &str, chunk_name: &str) -> Result<EvalOutput, ScriptError> {
+    eval_scene_with_params(source, chunk_name, &HashMap::new())
+}
+
+/// Evaluate a Luau script injecting optional parameter overrides for `ems.param(...)`.
+pub fn eval_scene_with_params(
+    source: &str,
+    chunk_name: &str,
+    overrides: &HashMap<String, f64>,
+) -> Result<EvalOutput, ScriptError> {
     let lua = Lua::new();
-    let state = Arc::new(Mutex::new(BuilderState::default()));
+    let state = Arc::new(Mutex::new(BuilderState {
+        overrides: overrides.clone(),
+        ..BuilderState::default()
+    }));
 
     register_print(&lua, Arc::clone(&state)).map_err(ScriptError::from_mlua)?;
     register_ems_api(&lua, Arc::clone(&state)).map_err(ScriptError::from_mlua)?;
@@ -107,7 +137,100 @@ pub fn eval_scene_named(source: &str, chunk_name: &str) -> Result<EvalOutput, Sc
     Ok(EvalOutput {
         scene,
         logs: std::mem::take(&mut st.logs),
+        params: std::mem::take(&mut st.params),
     })
+}
+
+/// Rewrite the default numeric literal of matching `ems.param("NAME", <default>, ...)` calls
+/// in a Luau source string while preserving comments, formatting, and option tables.
+pub fn patch_luau_param_defaults(source: &str, values: &HashMap<String, f64>) -> String {
+    if values.is_empty() {
+        return source.to_owned();
+    }
+    let mut out = String::with_capacity(source.len() + 32);
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if source[i..].starts_with("ems.param") {
+            let after_kw = i + "ems.param".len();
+            // Skip whitespace to '('
+            let mut j = after_kw;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let quote = bytes[j];
+                    let name_start = j + 1;
+                    let mut name_end = name_start;
+                    while name_end < bytes.len() && bytes[name_end] != quote {
+                        name_end += 1;
+                    }
+                    if name_end < bytes.len() {
+                        let name = &source[name_start..name_end];
+                        let mut k = name_end + 1;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b',' {
+                            k += 1;
+                            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                                k += 1;
+                            }
+                            let num_start = k;
+                            if k < bytes.len() && (bytes[k] == b'-' || bytes[k] == b'+') {
+                                k += 1;
+                            }
+                            let mut saw_digit = false;
+                            while k < bytes.len()
+                                && (bytes[k].is_ascii_digit()
+                                    || bytes[k] == b'.'
+                                    || bytes[k] == b'e'
+                                    || bytes[k] == b'E'
+                                    || ((bytes[k] == b'-' || bytes[k] == b'+')
+                                        && k > num_start
+                                        && (bytes[k - 1] == b'e' || bytes[k - 1] == b'E')))
+                            {
+                                if bytes[k].is_ascii_digit() {
+                                    saw_digit = true;
+                                }
+                                k += 1;
+                            }
+                            if saw_digit && let Some(&new_val) = values.get(name) {
+                                out.push_str(&source[i..num_start]);
+                                out.push_str(&format_clean_f64(new_val));
+                                i = k;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ch = source[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn format_clean_f64(v: f64) -> String {
+    let s = format!("{v:.4}");
+    if s.contains('.') {
+        let trimmed = s.trim_end_matches('0');
+        if trimmed.ends_with('.') {
+            format!("{trimmed}0")
+        } else {
+            trimmed.to_owned()
+        }
+    } else {
+        s
+    }
 }
 
 fn register_print(lua: &Lua, state: Arc<Mutex<BuilderState>>) -> LuaResult<()> {
@@ -135,6 +258,65 @@ fn register_ems_api(lua: &Lua, state: Arc<Mutex<BuilderState>>) -> LuaResult<()>
                 st.lock().unwrap().name = name;
                 Ok(())
             })?,
+        )?;
+    }
+
+    // ems.param(name, default, { min = ..., max = ..., step = ..., unit = "mm" }) -> number
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "param",
+            lua.create_function(
+                move |_, (name, default, opts): (String, f64, Option<Table>)| {
+                    if !default.is_finite() {
+                        return Err(mlua::Error::runtime(format!(
+                            "ems.param('{name}'): default must be finite"
+                        )));
+                    }
+                    let (min, max, step, unit) = if let Some(t) = opts {
+                        let lo = t
+                            .get::<Option<f64>>("min")?
+                            .unwrap_or_else(|| (default * 0.5).min(default - 1.0));
+                        let hi = t
+                            .get::<Option<f64>>("max")?
+                            .unwrap_or_else(|| (default * 1.5).max(default + 1.0));
+                        let step = t.get::<Option<f64>>("step")?;
+                        let unit = t.get::<Option<String>>("unit")?.unwrap_or_default();
+                        (lo, hi, step, unit)
+                    } else {
+                        (
+                            (default * 0.5).min(default - 1.0),
+                            (default * 1.5).max(default + 1.0),
+                            None,
+                            String::new(),
+                        )
+                    };
+                    if !min.is_finite() || !max.is_finite() || min >= max {
+                        return Err(mlua::Error::runtime(format!(
+                            "ems.param('{name}'): invalid bounds [{min}, {max}]"
+                        )));
+                    }
+
+                    let mut guard = st.lock().unwrap();
+                    if !guard.params.iter().any(|p| p.name == name) {
+                        guard.params.push(ParamDecl {
+                            name: name.clone(),
+                            default,
+                            min,
+                            max,
+                            step,
+                            unit,
+                        });
+                    }
+                    let val = guard
+                        .overrides
+                        .get(&name)
+                        .copied()
+                        .unwrap_or(default)
+                        .clamp(min, max);
+                    Ok(val)
+                },
+            )?,
         )?;
     }
 
@@ -661,5 +843,38 @@ assert(os.execute == nil, "os.execute must not exist in Luau sandbox")
         assert!(single.scene.nf2ff.is_some());
         let single_compiled = CompiledScene::compile(&single.scene).unwrap();
         assert!(single_compiled.dt > 0.0);
+    }
+
+    #[test]
+    fn ems_param_introspection_override_and_source_patch() {
+        let src = r#"
+local L = ems.param("PATCH_L", 13.5, { min = 11.0, max = 16.0, unit = "mm" })
+local W = ems.param("PATCH_W", 16.5, { min = 12.0, max = 20.0 })
+ems.uniform_grid({ nx = 10, ny = 10, nz = 10, dx = 1e-3 })
+ems.boundaries({ xmin = "pec", xmax = "pec", ymin = "pec", ymax = "pec", zmin = "pec", zmax = "pec" })
+ems.material("cu", { pec = true })
+ems.box("cu", { start = { -W * 0.1e-3, -L * 0.1e-3, 0 }, stop = { W * 0.1e-3, L * 0.1e-3, 0 } })
+print(string.format("L=%.3f,W=%.3f", L, W))
+"#;
+        let base = eval_scene(src).expect("base eval");
+        assert_eq!(base.params.len(), 2);
+        assert_eq!(base.params[0].name, "PATCH_L");
+        assert_eq!(base.params[0].unit, "mm");
+        assert_eq!(base.logs[0], "L=13.500,W=16.500");
+
+        let mut ov = HashMap::new();
+        ov.insert("PATCH_L".to_owned(), 14.25);
+        ov.insert("PATCH_W".to_owned(), 999.0); // clamped to max = 20.0
+        let overridden = eval_scene_with_params(src, "test.luau", &ov).expect("override eval");
+        assert_eq!(overridden.logs[0], "L=14.250,W=20.000");
+
+        let mut patch_vals = HashMap::new();
+        patch_vals.insert("PATCH_L".to_owned(), 13.44);
+        patch_vals.insert("PATCH_W".to_owned(), 16.5);
+        let patched = patch_luau_param_defaults(src, &patch_vals);
+        assert!(patched.contains("ems.param(\"PATCH_L\", 13.44, { min = 11.0"));
+        assert!(patched.contains("ems.param(\"PATCH_W\", 16.5, { min = 12.0"));
+        let re_eval = eval_scene(&patched).expect("patched eval");
+        assert_eq!(re_eval.logs[0], "L=13.440,W=16.500");
     }
 }

@@ -7,4 +7,5 @@ license.workspace = true
 [dependencies]
 gpuems-core = { path = "../gpuems-core" }
 mlua.workspace = true
+serde.workspace = true
 thiserror.workspace = true
