@@ -1,0 +1,18 @@
+[package]
+name = "gpuems-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gpuems"
+path = "src/main.rs"
+
+[dependencies]
+gpuems-core = { path = "../gpuems-core" }
+gpuems-lua = { path = "../gpuems-lua" }
+gpuems-gpu = { path = "../gpuems-gpu" }
+gpuems-openems = { path = "../gpuems-openems" }
+eframe.workspace = true
+bytemuck.workspace = true
+rfd = "0.18.0"
