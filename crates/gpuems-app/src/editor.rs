@@ -17,31 +17,132 @@ const COLOR_STRING: Color32 = Color32::from_rgb(0xa5, 0xd6, 0xa7);
 const COLOR_NUMBER: Color32 = Color32::from_rgb(0x80, 0xcb, 0xc4);
 const COLOR_COMMENT: Color32 = Color32::from_rgb(0x75, 0x75, 0x75);
 
+const MAX_EDITOR_UNDO: usize = 128;
+const TYPING_COALESCE_SECS: f64 = 0.45;
+
 pub struct LuauEditor {
     pub source: String,
     pub dirty: bool,
     pub error_line: Option<usize>,
     pub error_message: Option<String>,
     pub file_label: String,
+    undo_stack: Vec<String>,
+    redo_stack: Vec<String>,
+    last_committed: String,
+    pending_edit: bool,
+    last_edit_time: f64,
 }
 
 impl LuauEditor {
     pub fn new(initial_source: String, file_label: impl Into<String>) -> Self {
         Self {
+            last_committed: initial_source.clone(),
             source: initial_source,
             dirty: false,
             error_line: None,
             error_message: None,
             file_label: file_label.into(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            pending_edit: false,
+            last_edit_time: 0.0,
         }
     }
 
     pub fn set_source(&mut self, source: String, label: impl Into<String>) {
+        self.last_committed = source.clone();
         self.source = source;
         self.file_label = label.into();
         self.dirty = false;
         self.error_line = None;
         self.error_message = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.pending_edit = false;
+        self.last_edit_time = 0.0;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        (self.pending_edit && self.source != self.last_committed) || !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn push_undo_entry(&mut self, text: String) {
+        if self.undo_stack.last().is_some_and(|last| last == &text) {
+            return;
+        }
+        if self.undo_stack.len() >= MAX_EDITOR_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(text);
+    }
+
+    fn commit_pending(&mut self) {
+        if self.pending_edit && self.source != self.last_committed {
+            let committed = std::mem::replace(&mut self.last_committed, self.source.clone());
+            self.push_undo_entry(committed);
+        }
+        self.pending_edit = false;
+    }
+
+    pub fn record_edit(&mut self, before: String, now: f64) {
+        if self.source == before {
+            return;
+        }
+        self.redo_stack.clear();
+        let delta_bytes = (self.source.len() as isize - before.len() as isize).unsigned_abs();
+        let line_changed = self.source.lines().count() != before.lines().count();
+        let timed_out = self.pending_edit && (now - self.last_edit_time) >= TYPING_COALESCE_SECS;
+
+        if !self.pending_edit {
+            self.last_committed = before;
+            self.pending_edit = true;
+        } else if timed_out || delta_bytes > 1 || line_changed {
+            let committed = std::mem::replace(&mut self.last_committed, before);
+            self.push_undo_entry(committed);
+        }
+
+        if delta_bytes > 1 || line_changed {
+            self.commit_pending();
+        }
+        self.last_edit_time = now;
+        self.dirty = true;
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.pending_edit && self.source != self.last_committed {
+            self.redo_stack.push(self.source.clone());
+            self.source = self.last_committed.clone();
+            self.pending_edit = false;
+            self.dirty = true;
+            return true;
+        }
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.source.clone());
+            self.source = prev.clone();
+            self.last_committed = prev;
+            self.pending_edit = false;
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.commit_pending();
+        if let Some(next) = self.redo_stack.pop() {
+            let cur = self.source.clone();
+            self.push_undo_entry(cur);
+            self.source = next.clone();
+            self.last_committed = next;
+            self.pending_edit = false;
+            self.dirty = true;
+            return true;
+        }
+        false
     }
 
     pub fn set_error(&mut self, line: Option<usize>, message: String) {
@@ -57,6 +158,24 @@ impl LuauEditor {
     /// Render the left Luau script editor pane. Returns `true` if the user triggered Compile/Run.
     pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
         let mut trigger_reload = false;
+
+        // Intercept Ctrl+Shift+Z / Ctrl+Y (Redo) before Ctrl+Z (Undo) so TextEdit never double-handles
+        // and so undo/redo keeps working even after clicking outside the text box.
+        let (do_redo, do_undo, now) = ui.input_mut(|i| {
+            let redo = i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Z,
+            ) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+            let undo = !redo && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+            (redo, undo, i.time)
+        });
+        if do_redo {
+            self.redo();
+        } else if do_undo {
+            self.undo();
+        } else if self.pending_edit && (now - self.last_edit_time) >= TYPING_COALESCE_SECS {
+            self.commit_pending();
+        }
 
         // Pane header
         Frame::new()
@@ -75,8 +194,30 @@ impl LuauEditor {
                     ui.label(RichText::new(name).color(TEXT_MUTED));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if accent_button(ui, "COMPILE + LOAD [Ctrl+Enter]", true).clicked() {
+                        if accent_button(ui, "COMPILE [Ctrl+Enter]", true).clicked() {
                             trigger_reload = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                self.can_redo(),
+                                egui::Button::new(RichText::new("REDO").small())
+                                    .corner_radius(CornerRadius::ZERO),
+                            )
+                            .on_hover_text("Redo (Ctrl+Shift+Z / Ctrl+Y)")
+                            .clicked()
+                        {
+                            self.redo();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.can_undo(),
+                                egui::Button::new(RichText::new("UNDO").small())
+                                    .corner_radius(CornerRadius::ZERO),
+                            )
+                            .on_hover_text("Undo (Ctrl+Z)")
+                            .clicked()
+                        {
+                            self.undo();
                         }
                     });
                 });
@@ -139,6 +280,7 @@ impl LuauEditor {
                                     ui.fonts_mut(|f| f.layout_job(job))
                                 };
 
+                            let before_edit = self.source.clone();
                             let resp = ui.add(
                                 egui::TextEdit::multiline(&mut self.source)
                                     .id_salt("luau_text_edit")
@@ -150,7 +292,7 @@ impl LuauEditor {
                                     .layouter(&mut layouter),
                             );
                             if resp.changed() {
-                                self.dirty = true;
+                                self.record_edit(before_edit, now);
                             }
                         });
                     });
@@ -258,4 +400,41 @@ fn highlight_luau(code: &str, err_line: Option<usize>) -> LayoutJob {
     }
 
     job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn luau_editor_undo_redo_and_coalescing() {
+        let mut ed = LuauEditor::new("local x = 1".into(), "scene.luau");
+        assert!(!ed.can_undo());
+        assert!(!ed.can_redo());
+
+        // Fast single-char typing coalesces into one undo step
+        let b0 = ed.source.clone();
+        ed.source.push('0');
+        ed.record_edit(b0, 1.0);
+        let b1 = ed.source.clone();
+        ed.source.push('0');
+        ed.record_edit(b1, 1.1);
+        assert_eq!(ed.source, "local x = 100");
+        assert!(ed.undo());
+        assert_eq!(ed.source, "local x = 1");
+        assert!(ed.can_redo());
+        assert!(ed.redo());
+        assert_eq!(ed.source, "local x = 100");
+
+        // Multi-char paste creates its own undo checkpoint and clears redo on branch
+        let b2 = ed.source.clone();
+        ed.source.push_str("\nlocal y = 2");
+        ed.record_edit(b2, 2.0);
+        assert!(ed.undo());
+        assert_eq!(ed.source, "local x = 100");
+        let b3 = ed.source.clone();
+        ed.source.push_str(" -- branch");
+        ed.record_edit(b3, 3.0);
+        assert!(!ed.can_redo());
+    }
 }

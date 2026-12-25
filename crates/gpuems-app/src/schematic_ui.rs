@@ -25,9 +25,18 @@ enum CanvasView {
     CopperLayout,
 }
 
+const MAX_SCHEMATIC_UNDO: usize = 128;
+
+#[derive(Clone)]
+struct SchematicSnapshot {
+    schematic: Schematic,
+    selected_id: Option<u32>,
+}
+
 /// Interactive Qucs-style RF schematic editor with instant (<2 ms) analytical S-parameter preview.
 pub struct SchematicWorkspace {
     pub schematic: Schematic,
+    pub modified: bool,
     presets: Vec<Schematic>,
     selected_preset: usize,
     tool: EditorTool,
@@ -35,6 +44,11 @@ pub struct SchematicWorkspace {
     selected_id: Option<u32>,
     place_rot: i32,
     wire_start: Option<(i32, i32)>,
+
+    // Undo / Redo history (coalesces continuous pointer drags into single steps)
+    undo_stack: Vec<SchematicSnapshot>,
+    redo_stack: Vec<SchematicSnapshot>,
+    pending_drag_undo: Option<SchematicSnapshot>,
 
     // Canvas camera
     grid_px: f32,
@@ -62,6 +76,7 @@ impl Default for SchematicWorkspace {
         let layout_preview = build_physical_layout(&sch);
         Self {
             schematic: sch,
+            modified: false,
             presets,
             selected_preset: 0,
             tool: EditorTool::Select,
@@ -69,6 +84,9 @@ impl Default for SchematicWorkspace {
             selected_id: None,
             place_rot: 0,
             wire_start: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            pending_drag_undo: None,
             grid_px: 22.0,
             pan: Vec2::ZERO,
             calc_z0: 50.0,
@@ -90,6 +108,132 @@ pub enum SchematicAction {
 }
 
 impl SchematicWorkspace {
+    fn snapshot(&self) -> SchematicSnapshot {
+        SchematicSnapshot {
+            schematic: self.schematic.clone(),
+            selected_id: self.selected_id,
+        }
+    }
+
+    fn push_undo_snapshot(&mut self, snap: SchematicSnapshot) {
+        if self.undo_stack.len() >= MAX_SCHEMATIC_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snap);
+        self.redo_stack.clear();
+        self.modified = true;
+    }
+
+    fn push_undo(&mut self) {
+        self.commit_pending_drag_undo();
+        let snap = self.snapshot();
+        self.push_undo_snapshot(snap);
+    }
+
+    fn record_continuous_edit(&mut self, before: SchematicSnapshot) {
+        if self.pending_drag_undo.is_none() {
+            self.pending_drag_undo = Some(before);
+        }
+        self.modified = true;
+    }
+
+    fn commit_pending_drag_undo(&mut self) {
+        if let Some(snap) = self.pending_drag_undo.take() {
+            self.push_undo_snapshot(snap);
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.pending_drag_undo.is_some() || !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let target = if let Some(snap) = self.pending_drag_undo.take() {
+            snap
+        } else if let Some(snap) = self.undo_stack.pop() {
+            snap
+        } else {
+            return false;
+        };
+        self.redo_stack.push(self.snapshot());
+        self.schematic = target.schematic;
+        self.selected_id = target.selected_id;
+        self.wire_start = None;
+        self.dirty = true;
+        self.modified = true;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.commit_pending_drag_undo();
+        let Some(target) = self.redo_stack.pop() else {
+            return false;
+        };
+        let cur = self.snapshot();
+        if self.undo_stack.len() >= MAX_SCHEMATIC_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(cur);
+        self.schematic = target.schematic;
+        self.selected_id = target.selected_id;
+        self.wire_start = None;
+        self.dirty = true;
+        self.modified = true;
+        true
+    }
+
+    pub fn rotate_selected(&mut self) {
+        if let Some(sel) = self.selected_id {
+            if self.schematic.components.iter().any(|c| c.id == sel) {
+                self.push_undo();
+                if let Some(c) = self.schematic.components.iter_mut().find(|c| c.id == sel) {
+                    c.rot_deg = (c.rot_deg + 90) % 360;
+                    self.dirty = true;
+                }
+            }
+        } else {
+            self.place_rot = (self.place_rot + 90) % 360;
+        }
+    }
+
+    pub fn delete_selected(&mut self) {
+        if let Some(sel) = self.selected_id
+            && self.schematic.components.iter().any(|c| c.id == sel)
+        {
+            self.push_undo();
+            self.schematic.components.retain(|c| c.id != sel);
+            self.selected_id = None;
+            self.dirty = true;
+        }
+    }
+
+    pub fn clear_schematic(&mut self) {
+        self.push_undo();
+        self.schematic = Schematic {
+            name: self.schematic.name.clone(),
+            substrate: self.schematic.substrate.clone(),
+            sweep: self.schematic.sweep.clone(),
+            components: Vec::new(),
+            wires: Vec::new(),
+        };
+        self.selected_id = None;
+        self.wire_start = None;
+        self.dirty = true;
+    }
+
+    pub fn compile_action(&mut self) -> SchematicAction {
+        let (luau, layout) = compile_to_luau(&self.schematic);
+        self.layout_preview = layout;
+        SchematicAction::CompileTo3dEm {
+            luau_source: luau,
+            name: self.schematic.name.clone(),
+        }
+    }
+
     fn recompute_fast(&mut self) {
         let t0 = Instant::now();
         self.fast_sparam = simulate_fast(&self.schematic);
@@ -101,11 +245,20 @@ impl SchematicWorkspace {
     pub fn ui(&mut self, ui: &mut egui::Ui) -> SchematicAction {
         let mut action = SchematicAction::None;
 
-        // Keyboard shortcuts on schematic canvas
-        let (key_r, key_del, key_esc) = ui.input(|i| {
+        // Keyboard shortcuts on schematic canvas (check Ctrl+Shift+Z / Ctrl+Y before Ctrl+Z)
+        let wants_kb = ui.ctx().egui_wants_keyboard_input();
+        let (key_redo, key_undo, key_r, key_del, key_esc) = ui.input_mut(|i| {
+            let redo = !wants_kb
+                && (i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::Z,
+                ) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y));
+            let undo = !wants_kb && !redo && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
             (
+                redo,
+                undo,
                 i.key_pressed(egui::Key::R) && !i.modifiers.command,
-                i.key_pressed(egui::Key::Delete),
+                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
                 i.key_pressed(egui::Key::Escape),
             )
         });
@@ -113,22 +266,16 @@ impl SchematicWorkspace {
             self.tool = EditorTool::Select;
             self.wire_start = None;
         }
-        if key_r && !ui.ctx().egui_wants_keyboard_input() {
-            if let Some(sel) = self.selected_id {
-                if let Some(c) = self.schematic.components.iter_mut().find(|c| c.id == sel) {
-                    c.rot_deg = (c.rot_deg + 90) % 360;
-                    self.dirty = true;
-                }
-            } else {
-                self.place_rot = (self.place_rot + 90) % 360;
-            }
+        if key_redo {
+            self.redo();
+        } else if key_undo {
+            self.undo();
         }
-        if key_del
-            && !ui.ctx().egui_wants_keyboard_input()
-            && let Some(sel) = self.selected_id.take()
-        {
-            self.schematic.components.retain(|c| c.id != sel);
-            self.dirty = true;
+        if key_r && !wants_kb {
+            self.rotate_selected();
+        }
+        if key_del && !wants_kb {
+            self.delete_selected();
         }
 
         // Left Panel: Palette + MSUB + LineCalc + Inspector
@@ -169,12 +316,7 @@ impl SchematicWorkspace {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if accent_button(ui, "COMPILE TO 3D EM ->", true).clicked() {
-                                        let (luau, layout) = compile_to_luau(&self.schematic);
-                                        self.layout_preview = layout;
-                                        action = SchematicAction::CompileTo3dEm {
-                                            luau_source: luau,
-                                            name: self.schematic.name.clone(),
-                                        };
+                                        action = self.compile_action();
                                     }
                                     if accent_button(ui, "EXPORT .sNp", false).clicked() {
                                         action = SchematicAction::ExportFastSnp(
@@ -197,6 +339,10 @@ impl SchematicWorkspace {
                 self.center_canvas(ui);
             });
 
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.commit_pending_drag_undo();
+        }
+
         if self.dirty {
             self.recompute_fast();
         }
@@ -215,6 +361,7 @@ impl SchematicWorkspace {
                 ui.label(RichText::new("RF SCHEMATIC PRESETS").color(ACCENT).small());
                 ui.horizontal(|ui| {
                     let lbl = self.presets[self.selected_preset].name.clone();
+                    let mut picked_preset = None;
                     egui::ComboBox::from_id_salt("qucs_preset_combo")
                         .selected_text(lbl)
                         .width(205.0)
@@ -224,23 +371,19 @@ impl SchematicWorkspace {
                                     .selectable_label(self.selected_preset == i, &p.name)
                                     .clicked()
                                 {
-                                    self.selected_preset = i;
-                                    self.schematic = p.clone();
-                                    self.selected_id = None;
-                                    self.dirty = true;
+                                    picked_preset = Some(i);
                                 }
                             }
                         });
-                    if accent_button(ui, "NEW", false).clicked() {
-                        self.schematic = Schematic {
-                            name: "Custom RF Circuit".into(),
-                            substrate: self.schematic.substrate.clone(),
-                            sweep: self.schematic.sweep.clone(),
-                            components: Vec::new(),
-                            wires: Vec::new(),
-                        };
+                    if let Some(i) = picked_preset {
+                        self.push_undo();
+                        self.selected_preset = i;
+                        self.schematic = self.presets[i].clone();
                         self.selected_id = None;
                         self.dirty = true;
+                    }
+                    if accent_button(ui, "NEW", false).clicked() {
+                        self.clear_schematic();
                     }
                 });
             });
@@ -300,7 +443,10 @@ impl SchematicWorkspace {
                 .iter()
                 .position(|c| c.id == sel_id)
         {
+            let before_inspector = self.snapshot();
             let mut delete_me = false;
+            let mut rotate_me = false;
+            let mut changed = false;
             Frame::new()
                 .fill(BG_DARK)
                 .stroke(Stroke::new(1.0, ACCENT))
@@ -322,13 +468,11 @@ impl SchematicWorkspace {
                                 delete_me = true;
                             }
                             if accent_button(ui, "ROT", false).clicked() {
-                                comp.rot_deg = (comp.rot_deg + 90) % 360;
-                                self.dirty = true;
+                                rotate_me = true;
                             }
                         });
                     });
 
-                    let mut changed = false;
                     match &mut comp.kind {
                         ComponentKind::Mlin { w_mm, l_mm } => {
                             changed |= drag_f64(ui, "W [mm]", w_mm, 0.02, 0.05..=25.0);
@@ -412,15 +556,21 @@ impl SchematicWorkspace {
                         self.dirty = true;
                     }
                 });
+            if changed {
+                self.record_continuous_edit(before_inspector);
+            }
+            if rotate_me {
+                self.rotate_selected();
+            }
             if delete_me {
-                self.schematic.components.retain(|c| c.id != sel_id);
-                self.selected_id = None;
-                self.dirty = true;
+                self.delete_selected();
             }
             ui.add_space(4.0);
         }
 
         // MSUB Substrate & Sweep
+        let before_msub = self.snapshot();
+        let mut msub_changed = false;
         Frame::new()
             .fill(BG_DARK)
             .stroke(Stroke::new(1.0, BORDER))
@@ -432,46 +582,46 @@ impl SchematicWorkspace {
                         .color(ACCENT)
                         .small(),
                 );
-                let mut changed = false;
-                changed |= drag_f64(
+                msub_changed |= drag_f64(
                     ui,
                     "eps_r",
                     &mut self.schematic.substrate.eps_r,
                     0.02,
                     1.0..=30.0,
                 );
-                changed |= drag_f64(
+                msub_changed |= drag_f64(
                     ui,
                     "h [mm]",
                     &mut self.schematic.substrate.h_mm,
                     0.01,
                     0.05..=10.0,
                 );
-                changed |= drag_f64(
+                msub_changed |= drag_f64(
                     ui,
                     "tan_d",
                     &mut self.schematic.substrate.tan_d,
                     0.0002,
                     0.0..=0.2,
                 );
-                changed |= drag_f64(
+                msub_changed |= drag_f64(
                     ui,
                     "f_start [GHz]",
                     &mut self.schematic.sweep.f_start_ghz,
                     0.1,
                     0.05..=60.0,
                 );
-                changed |= drag_f64(
+                msub_changed |= drag_f64(
                     ui,
                     "f_stop  [GHz]",
                     &mut self.schematic.sweep.f_stop_ghz,
                     0.1,
                     0.1..=100.0,
                 );
-                if changed {
-                    self.dirty = true;
-                }
             });
+        if msub_changed {
+            self.record_continuous_edit(before_msub);
+            self.dirty = true;
+        }
 
         ui.add_space(4.0);
 
@@ -526,6 +676,29 @@ impl SchematicWorkspace {
                         self.canvas_view = CanvasView::CopperLayout;
                     }
                     ui.separator();
+                    if ui
+                        .add_enabled(
+                            self.can_undo(),
+                            egui::Button::new(RichText::new("UNDO").small())
+                                .corner_radius(CornerRadius::ZERO),
+                        )
+                        .on_hover_text("Undo (Ctrl+Z)")
+                        .clicked()
+                    {
+                        self.undo();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.can_redo(),
+                            egui::Button::new(RichText::new("REDO").small())
+                                .corner_radius(CornerRadius::ZERO),
+                        )
+                        .on_hover_text("Redo (Ctrl+Shift+Z / Ctrl+Y)")
+                        .clicked()
+                    {
+                        self.redo();
+                    }
+                    ui.separator();
                     ui.label(
                         RichText::new(format!(
                             "{} comps | {} wires | {} traces",
@@ -569,16 +742,17 @@ impl SchematicWorkspace {
         }
 
         let origin = rect.center() + self.pan;
+        let grid_px = self.grid_px;
         let g2s = |gx: i32, gy: i32| -> Pos2 {
             Pos2::new(
-                origin.x + gx as f32 * self.grid_px,
-                origin.y + gy as f32 * self.grid_px,
+                origin.x + gx as f32 * grid_px,
+                origin.y + gy as f32 * grid_px,
             )
         };
         let s2g = |pos: Pos2| -> (i32, i32) {
             (
-                ((pos.x - origin.x) / self.grid_px).round() as i32,
-                ((pos.y - origin.y) / self.grid_px).round() as i32,
+                ((pos.x - origin.x) / grid_px).round() as i32,
+                ((pos.y - origin.y) / grid_px).round() as i32,
             )
         };
 
@@ -612,6 +786,7 @@ impl SchematicWorkspace {
                 EditorTool::Wire => {
                     if let Some((x1, y1)) = self.wire_start.take() {
                         if x1 != gx || y1 != gy {
+                            self.push_undo();
                             // Orthogonal L-wire routing
                             if x1 != gx && y1 != gy {
                                 self.schematic.wires.push(Wire {
@@ -641,6 +816,7 @@ impl SchematicWorkspace {
                     }
                 }
                 EditorTool::Place(kind_name) => {
+                    self.push_undo();
                     let inst = self.make_component(kind_name, gx, gy);
                     let id = inst.id;
                     self.schematic.components.push(inst);
@@ -656,16 +832,25 @@ impl SchematicWorkspace {
             && let (Some(sel_id), Some(pos)) = (self.selected_id, resp.interact_pointer_pos())
         {
             let (gx, gy) = s2g(pos);
-            if let Some(c) = self
+            let will_move = self
                 .schematic
                 .components
-                .iter_mut()
+                .iter()
                 .find(|c| c.id == sel_id)
-                && (c.x != gx || c.y != gy)
-            {
-                c.x = gx;
-                c.y = gy;
-                self.dirty = true;
+                .is_some_and(|c| c.x != gx || c.y != gy);
+            if will_move {
+                let before_drag = self.snapshot();
+                if let Some(c) = self
+                    .schematic
+                    .components
+                    .iter_mut()
+                    .find(|c| c.id == sel_id)
+                {
+                    c.x = gx;
+                    c.y = gy;
+                    self.dirty = true;
+                }
+                self.record_continuous_edit(before_drag);
             }
         }
 
@@ -738,7 +923,7 @@ impl SchematicWorkspace {
         p.text(
             rect.left_bottom() + Vec2::new(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
-            "LMB: SELECT/PLACE/WIRE | R: ROTATE | DEL: DELETE | RMB: PAN | SCROLL: ZOOM",
+            "LMB: SELECT/PLACE/WIRE | R: ROTATE | DEL: DELETE | CTRL+Z: UNDO | CTRL+SHIFT+Z: REDO | RMB: PAN",
             egui::FontId::monospace(10.0),
             TEXT_MUTED,
         );
@@ -914,4 +1099,39 @@ fn drag_f64(
             .changed();
     });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schematic_undo_redo_and_drag_coalescing() {
+        let mut ws = SchematicWorkspace::default();
+        let initial_count = ws.schematic.components.len();
+        assert!(!ws.can_undo());
+
+        // Discrete delete -> undo -> redo
+        ws.selected_id = Some(ws.schematic.components[0].id);
+        ws.delete_selected();
+        assert_eq!(ws.schematic.components.len(), initial_count - 1);
+        assert!(ws.undo());
+        assert_eq!(ws.schematic.components.len(), initial_count);
+        assert!(ws.redo());
+        assert_eq!(ws.schematic.components.len(), initial_count - 1);
+
+        // Continuous drag coalesces multiple intermediate updates into one undo step
+        ws.undo();
+        let orig_x = ws.schematic.components[0].x;
+        let snap1 = ws.snapshot();
+        ws.schematic.components[0].x = orig_x + 1;
+        ws.record_continuous_edit(snap1);
+        let snap2 = ws.snapshot();
+        ws.schematic.components[0].x = orig_x + 5;
+        ws.record_continuous_edit(snap2);
+        ws.commit_pending_drag_undo();
+        assert_eq!(ws.schematic.components[0].x, orig_x + 5);
+        assert!(ws.undo());
+        assert_eq!(ws.schematic.components[0].x, orig_x);
+    }
 }
