@@ -1,0 +1,112 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CoreError, CoreResult};
+
+/// Current JSON project schema version.
+pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+
+/// Compute backend preference persisted in project JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendChoice {
+    #[default]
+    Cuda,
+    Wgpu,
+    Rocm,
+    Cpu,
+}
+
+impl BackendChoice {
+    pub const ALL: [Self; 4] = [Self::Cuda, Self::Wgpu, Self::Rocm, Self::Cpu];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cuda => "CUDA",
+            Self::Wgpu => "WGPU",
+            Self::Rocm => "ROCm",
+            Self::Cpu => "CPU",
+        }
+    }
+}
+
+/// Optional OpenEMS external CLI tool paths (process-boundary interop).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OpenEmsConfig {
+    /// Optional path to `openEMS` executable (otherwise resolved from `PATH`).
+    #[serde(default)]
+    pub openems_bin: Option<String>,
+    /// Optional path to `nf2ff` executable (otherwise resolved from `PATH`).
+    #[serde(default)]
+    pub nf2ff_bin: Option<String>,
+}
+
+/// Versioned JSON project file (`*.gpuems.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectFile {
+    pub schema_version: u32,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Relative path to the entry `.luau` / `.lua` script.
+    pub entry_script: String,
+    #[serde(default)]
+    pub backend: BackendChoice,
+    /// Relative output directory for field dumps, CSX XML, and Touchstone files.
+    #[serde(default = "default_output_dir")]
+    pub output_dir: String,
+    #[serde(default)]
+    pub openems: OpenEmsConfig,
+}
+
+fn default_output_dir() -> String {
+    "sim_out".into()
+}
+
+impl ProjectFile {
+    pub fn new(name: impl Into<String>, entry_script: impl Into<String>) -> Self {
+        Self {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            name: name.into(),
+            description: String::new(),
+            entry_script: entry_script.into(),
+            backend: BackendChoice::Cuda,
+            output_dir: default_output_dir(),
+            openems: OpenEmsConfig::default(),
+        }
+    }
+
+    /// Load and validate a `*.gpuems.json` project file from disk.
+    pub fn load(path: &Path) -> CoreResult<Self> {
+        let raw = fs::read_to_string(path)?;
+        let project: Self = serde_json::from_str(&raw)?;
+        if project.schema_version != PROJECT_SCHEMA_VERSION {
+            return Err(CoreError::UnsupportedSchema {
+                found: project.schema_version,
+                supported: PROJECT_SCHEMA_VERSION,
+            });
+        }
+        Ok(project)
+    }
+
+    /// Save this project as pretty-printed JSON.
+    pub fn save(&self, path: &Path) -> CoreResult<()> {
+        let json = serde_json::to_string_pretty(self)?;
+        fs::write(path, json)?;
+        Ok(())
+    }
+
+    /// Resolve `entry_script` relative to the project file's parent directory.
+    pub fn resolve_script_path(&self, project_file_path: &Path) -> PathBuf {
+        let root = project_file_path.parent().unwrap_or_else(|| Path::new("."));
+        root.join(&self.entry_script)
+    }
+
+    /// Resolve `output_dir` relative to the project file's parent directory.
+    pub fn resolve_output_dir(&self, project_file_path: &Path) -> PathBuf {
+        let root = project_file_path.parent().unwrap_or_else(|| Path::new("."));
+        root.join(&self.output_dir)
+    }
+}
