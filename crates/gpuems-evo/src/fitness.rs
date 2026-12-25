@@ -202,6 +202,11 @@ pub fn score_candidate(
         if !band_scores.is_empty() {
             m.worst_inband_s11_db = overall_worst;
             s11_term = band_scores.iter().sum::<f64>() / band_scores.len() as f64;
+            // Smooth frequency-pulling guidance so out-of-band resonances climb smoothly toward f0
+            let f0 = goal.primary_f0_ghz().max(0.05);
+            let df_rel = (m.f_res_ghz - f0) / (0.12 * f0);
+            let pull = 0.35 * (-m.best_s11_db).min(18.0) * (-df_rel * df_rel).exp();
+            s11_term += pull;
         }
 
         // Contiguous -10 dB bandwidth around primary target frequency

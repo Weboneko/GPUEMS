@@ -72,8 +72,8 @@ impl PixelAntennaSpec {
         let f0 = f0_ghz.max(0.3) * 1e9;
         let er = eps_r.max(1.0);
         let lambda_g_mm = (C0 / (f0 * (0.5 * (er + 1.0)).sqrt())) * 1e3;
-        let w = ((lambda_g_mm * 0.65) * 2.0).round() / 2.0;
-        let l = ((lambda_g_mm * 0.60) * 2.0).round() / 2.0;
+        let w = ((lambda_g_mm * 0.56) * 2.0).round() / 2.0;
+        let l = ((lambda_g_mm * 0.50) * 2.0).round() / 2.0;
         Self {
             name: format!("Evolved {f0_ghz:.2} GHz Planar Antenna"),
             f0_ghz,
@@ -84,8 +84,8 @@ impl PixelAntennaSpec {
             z0_ohm: 50.0,
             canvas_w_mm: w.clamp(6.0, 140.0),
             canvas_h_mm: l.clamp(6.0, 140.0),
-            nx: 12,
-            ny: 12,
+            nx: 14,
+            ny: 14,
             feed_len_mm: (h_mm * 6.0).clamp(3.0, 10.0),
             board_margin_mm: (lambda_g_mm * 0.22).clamp(4.0, 20.0),
             symmetry: SymmetryMode::MirrorX,
@@ -170,12 +170,12 @@ impl PixelGenome {
         g0.repair_drc(spec);
         pop.push(g0);
 
-        // 1: Inset-notched patch
+        // 1: Inset-notched patch (classic 50 Ohm inset cavity)
         if pop.len() < pop_size {
             let mut g = Self::empty(nx, ny);
-            g.fill_rect(nx / 8, 0, nx - nx / 8, (ny * 4) / 5, true);
+            g.fill_rect(1, 0, nx - 1, (ny * 3) / 4, true);
             let mid = nx / 2;
-            let notch_h = (ny / 4).max(1);
+            let notch_h = (ny / 3).max(2);
             if mid >= 2 && mid + 1 < nx {
                 g.fill_rect(mid - 2, 0, mid - 1, notch_h, false);
                 g.fill_rect(mid + 1, 0, mid + 2, notch_h, false);
