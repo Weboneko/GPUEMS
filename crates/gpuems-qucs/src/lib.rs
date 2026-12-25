@@ -4,15 +4,22 @@
 pub mod codegen;
 pub mod fast_sim;
 pub mod microstrip;
+pub mod part;
 pub mod presets;
 pub mod schema;
 
 pub use codegen::{
-    LayoutBox, LayoutPort, LayoutVia, PhysicalLayout, build_physical_layout, compile_to_luau,
+    LayoutBox, LayoutBox3d, LayoutCyl3d, LayoutPort, LayoutVia, PhysicalLayout,
+    build_physical_layout, build_physical_layout_with_parts, compile_to_luau,
+    compile_to_luau_with_parts,
 };
-pub use fast_sim::simulate_fast;
+pub use fast_sim::{simulate_fast, simulate_fast_with_parts};
 pub use microstrip::{
     MicrostripParams, analyze_mcoupled, analyze_mlin, electrical_length_mm, synthesize_mlin_width,
+};
+pub use part::{
+    EvaluatedPart2D, PART_SCHEMA_VERSION, PartAnalyticalModel, PartDefinition, PartGeomSpec,
+    PartLibrary, PartParamSpec, PartPinSpec, eval_expr, evaluate_part_2d,
 };
 pub use presets::schematic_presets;
 pub use schema::{ComponentInst, ComponentKind, Schematic, Substrate, SweepConfig, Wire};
@@ -93,5 +100,87 @@ mod tests {
                 .unwrap_or_else(|e| panic!("FDTD compile for '{}' failed: {e}", sch.name));
             assert!(compiled.dt > 0.0);
         }
+    }
+
+    #[test]
+    fn custom_json_part_parses_resonates_and_compiles_to_luau() {
+        let raw =
+            include_str!("../../../examples/manager_tree_5g8/parts/patch_5g8_teflon.part.json");
+        let def: PartDefinition = serde_json::from_str(raw).expect("valid patch_5g8_teflon JSON");
+        assert_eq!(def.schema_version, PART_SCHEMA_VERSION);
+        assert_eq!(def.id, "patch_5g8_teflon");
+
+        let mut lib = PartLibrary::default();
+        let params = def.default_param_values();
+        lib.insert(def);
+
+        let sch = Schematic {
+            name: "5.8 GHz Patch Test".into(),
+            substrate: Substrate {
+                name: "Teflon 0.76".into(),
+                eps_r: 3.0,
+                h_mm: 0.76,
+                t_um: 35.0,
+                tan_d: 0.0018,
+                rho: 1.72e-8,
+            },
+            sweep: SweepConfig {
+                f_start_ghz: 4.5,
+                f_stop_ghz: 7.0,
+                num_points: 251,
+                f0_ghz: 5.8,
+            },
+            components: vec![
+                ComponentInst {
+                    id: 1,
+                    designator: "P1".into(),
+                    x: -4,
+                    y: 0,
+                    rot_deg: 0,
+                    kind: ComponentKind::Port {
+                        port_num: 1,
+                        z0: 100.0,
+                        excite: true,
+                    },
+                },
+                ComponentInst {
+                    id: 2,
+                    designator: "ANT1".into(),
+                    x: 0,
+                    y: 0,
+                    rot_deg: 0,
+                    kind: ComponentKind::CustomPart {
+                        part_id: "patch_5g8_teflon".into(),
+                        params,
+                    },
+                },
+            ],
+            wires: vec![Wire {
+                x1: -4,
+                y1: 0,
+                x2: -2,
+                y2: 0,
+            }],
+        };
+
+        // Fast analytical patch cavity model must show a clear resonance dip near 5.8 GHz
+        let mat = simulate_fast_with_parts(&sch, &lib);
+        assert_eq!(mat.num_ports, 1);
+        let min_s11_db = (0..mat.freqs_hz.len())
+            .map(|fi| mat.mag_db(fi, 0, 0))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_s11_db < -15.0,
+            "expected patch cavity resonance dip < -15 dB, got {min_s11_db:.2} dB"
+        );
+
+        // Compile schematic containing CustomPart directly to valid Luau + FDTD CompiledScene
+        let (luau, layout) = compile_to_luau_with_parts(&sch, &lib);
+        assert_eq!(layout.boxes.len(), 4);
+        assert_eq!(layout.ports.len(), 1);
+        let eval = gpuems_lua::eval_scene_named(&luau, "patch_test")
+            .unwrap_or_else(|e| panic!("custom part Luau failed: {e}\n{luau}"));
+        let compiled = CompiledScene::compile(&eval.scene).unwrap();
+        assert!(compiled.dt > 0.0);
     }
 }

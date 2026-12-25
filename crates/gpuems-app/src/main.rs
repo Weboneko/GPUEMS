@@ -3,6 +3,7 @@
 mod app;
 mod console;
 mod editor;
+mod part_preview;
 mod plots;
 mod projects_ui;
 mod schematic_ui;

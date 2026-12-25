@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "id": "radial_stub_5g8",
+  "name": "5.8 GHz Radial Stub",
+  "category": "microstrip",
+  "description": "Stepped broadband microstrip radial stub (quarter-wave RF choke at 5.8 GHz on 0.76 mm Teflon).",
+  "designator_prefix": "STUB",
+  "params": {
+    "neck_w_mm": { "default": 0.51, "min": 0.15, "max": 4.0, "step": 0.02, "unit": "mm" },
+    "neck_l_mm": { "default": 1.20, "min": 0.20, "max": 8.0, "step": 0.05, "unit": "mm" },
+    "rad_l_mm":  { "default": 7.60, "min": 1.00, "max": 30.0, "step": 0.05, "unit": "mm" },
+    "rad_w_mm":  { "default": 6.40, "min": 1.00, "max": 25.0, "step": 0.05, "unit": "mm" }
+  },
+  "pins": [
+    { "name": "in", "grid_dx": -2, "grid_dy": 0, "phys_x": "0", "phys_y": "0" }
+  ],
+  "geometry": [
+    { "kind": "copper_rect", "x0": "0", "y0": "-0.5*neck_w_mm", "x1": "neck_l_mm", "y1": "0.5*neck_w_mm" },
+    { "kind": "copper_rect", "x0": "neck_l_mm", "y0": "-0.25*rad_w_mm", "x1": "neck_l_mm + 0.45*rad_l_mm", "y1": "0.25*rad_w_mm" },
+    { "kind": "copper_rect", "x0": "neck_l_mm + 0.45*rad_l_mm", "y0": "-0.5*rad_w_mm", "x1": "neck_l_mm + rad_l_mm", "y1": "0.5*rad_w_mm" }
+  ],
+  "analytical_model": {
+    "kind": "open_stub",
+    "w_expr": "0.55*rad_w_mm",
+    "l_expr": "neck_l_mm + rad_l_mm"
+  }
+}

@@ -201,6 +201,8 @@ impl GpuemsApp {
         self.active_script_rel = script_rel.clone();
         self.editor.set_source(src, script_rel);
         self.running = false;
+        self.schematic_ws
+            .set_project_parts_dir(Some(proj.resolve_parts_dir(path)));
 
         let target_mode = match proj.default_mode {
             ProjectMode::Em3d => AppMode::Em3D,

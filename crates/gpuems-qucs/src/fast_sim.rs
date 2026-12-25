@@ -9,7 +9,8 @@ use crate::microstrip::{
     analyze_mcoupled, analyze_mlin, mbend_parasitics, mgap_caps, mopen_fringing_cap,
     mvia_inductance_h,
 };
-use crate::schema::{ComponentKind, Schematic};
+use crate::part::{PartAnalyticalModel, PartLibrary, eval_expr};
+use crate::schema::{ComponentKind, Schematic, Substrate};
 
 /// Lightweight complex number (`f64`) keeping `gpuems-qucs` zero-bloat and fast.
 #[derive(Debug, Clone, Copy, Default)]
@@ -132,6 +133,11 @@ impl UnionFind {
 
 /// Evaluate the full multi-port analytical S-parameter matrix of a `Schematic` in < 2 ms.
 pub fn simulate_fast(sch: &Schematic) -> SParamMatrix {
+    simulate_fast_with_parts(sch, &PartLibrary::default())
+}
+
+/// Evaluate the full multi-port analytical S-parameter matrix resolving any `CustomPart` definitions.
+pub fn simulate_fast_with_parts(sch: &Schematic, lib: &PartLibrary) -> SParamMatrix {
     // 1. Collect all unique grid coordinates referenced by pins and wires.
     let mut pt_id: HashMap<(i32, i32), usize> = HashMap::new();
     let mut get_pt = |p: (i32, i32)| -> usize {
@@ -141,7 +147,11 @@ pub fn simulate_fast(sch: &Schematic) -> SParamMatrix {
 
     let mut comp_pin_ids: Vec<Vec<usize>> = Vec::with_capacity(sch.components.len());
     for comp in &sch.components {
-        let pins = comp.pin_positions().into_iter().map(&mut get_pt).collect();
+        let pins = comp
+            .pin_positions_with_lib(lib)
+            .into_iter()
+            .map(&mut get_pt)
+            .collect();
         comp_pin_ids.push(pins);
     }
     let wire_pairs: Vec<(usize, usize)> = sch
@@ -236,9 +246,9 @@ pub fn simulate_fast(sch: &Schematic) -> SParamMatrix {
         // Stamp all schematic components
         for (ci, comp) in sch.components.iter().enumerate() {
             let ns = &comp_nodes[ci];
-            match comp.kind {
+            match &comp.kind {
                 ComponentKind::Mlin { w_mm, l_mm } => {
-                    let p = analyze_mlin(&sch.substrate, w_mm, freq);
+                    let p = analyze_mlin(&sch.substrate, *w_mm, freq);
                     stamp_tline(
                         &mut y,
                         num_nodes,
@@ -247,7 +257,7 @@ pub fn simulate_fast(sch: &Schematic) -> SParamMatrix {
                         p.z0,
                         p.alpha_np_m,
                         p.beta_rad_m,
-                        l_mm * 1e-3,
+                        *l_mm * 1e-3,
                     );
                 }
                 ComponentKind::Mtee {
@@ -281,21 +291,21 @@ pub fn simulate_fast(sch: &Schematic) -> SParamMatrix {
                     stamp_shunt(&mut y, num_nodes, ns[0], C64::new(0.0, omega * c_b * 1.4));
                 }
                 ComponentKind::Mbend { w_mm } => {
-                    let (l_b, c_b) = mbend_parasitics(&sch.substrate, w_mm, 0.0);
+                    let (l_b, c_b) = mbend_parasitics(&sch.substrate, *w_mm, 0.0);
                     let y_s = C64::new(0.0, omega * l_b.max(1e-13)).inv();
                     stamp_two_port_series(&mut y, num_nodes, ns[0], ns[1], y_s);
                     stamp_shunt(&mut y, num_nodes, ns[0], C64::new(0.0, 0.5 * omega * c_b));
                     stamp_shunt(&mut y, num_nodes, ns[1], C64::new(0.0, 0.5 * omega * c_b));
                 }
                 ComponentKind::Mmbend { w_mm, miter } => {
-                    let (l_b, c_b) = mbend_parasitics(&sch.substrate, w_mm, miter);
+                    let (l_b, c_b) = mbend_parasitics(&sch.substrate, *w_mm, *miter);
                     let y_s = C64::new(0.0, omega * l_b.max(1e-13)).inv();
                     stamp_two_port_series(&mut y, num_nodes, ns[0], ns[1], y_s);
                     stamp_shunt(&mut y, num_nodes, ns[0], C64::new(0.0, 0.5 * omega * c_b));
                     stamp_shunt(&mut y, num_nodes, ns[1], C64::new(0.0, 0.5 * omega * c_b));
                 }
                 ComponentKind::Mstep { w1_mm, w2_mm } => {
-                    let ratio = (w1_mm.max(w2_mm) / w1_mm.min(w2_mm).max(0.01) - 1.0).max(0.0);
+                    let ratio = (w1_mm.max(*w2_mm) / w1_mm.min(*w2_mm).max(0.01) - 1.0).max(0.0);
                     let (l_b, c_b) = mbend_parasitics(&sch.substrate, 0.5 * (w1_mm + w2_mm), 0.5);
                     let y_s = C64::new(0.0, omega * (l_b * 0.25 * (1.0 + ratio)).max(1e-14)).inv();
                     stamp_two_port_series(&mut y, num_nodes, ns[0], ns[1], y_s);
@@ -307,18 +317,18 @@ pub fn simulate_fast(sch: &Schematic) -> SParamMatrix {
                     );
                 }
                 ComponentKind::Mcoupled { w_mm, s_mm, l_mm } => {
-                    let (ev, od) = analyze_mcoupled(&sch.substrate, w_mm, s_mm, freq);
+                    let (ev, od) = analyze_mcoupled(&sch.substrate, *w_mm, *s_mm, freq);
                     stamp_coupled_tline(
                         &mut y,
                         num_nodes,
                         [ns[0], ns[1], ns[2], ns[3]],
                         ev,
                         od,
-                        l_mm * 1e-3,
+                        *l_mm * 1e-3,
                     );
                 }
                 ComponentKind::Mgap { w1_mm, w2_mm, s_mm } => {
-                    let (cg, cp) = mgap_caps(&sch.substrate, 0.5 * (w1_mm + w2_mm), s_mm);
+                    let (cg, cp) = mgap_caps(&sch.substrate, 0.5 * (w1_mm + w2_mm), *s_mm);
                     stamp_two_port_series(
                         &mut y,
                         num_nodes,
@@ -330,7 +340,7 @@ pub fn simulate_fast(sch: &Schematic) -> SParamMatrix {
                     stamp_shunt(&mut y, num_nodes, ns[1], C64::new(0.0, omega * cp));
                 }
                 ComponentKind::Mvia { d_mm } => {
-                    let l_via = mvia_inductance_h(&sch.substrate, d_mm).max(1e-13);
+                    let l_via = mvia_inductance_h(&sch.substrate, *d_mm).max(1e-13);
                     stamp_shunt(
                         &mut y,
                         num_nodes,
@@ -339,8 +349,105 @@ pub fn simulate_fast(sch: &Schematic) -> SParamMatrix {
                     );
                 }
                 ComponentKind::Mopen { w_mm } => {
-                    let c_open = mopen_fringing_cap(&sch.substrate, w_mm, freq);
+                    let c_open = mopen_fringing_cap(&sch.substrate, *w_mm, freq);
                     stamp_shunt(&mut y, num_nodes, ns[0], C64::new(0.0, omega * c_open));
+                }
+                ComponentKind::Mpatch {
+                    w_mm,
+                    l_mm,
+                    inset_mm,
+                    ..
+                } => {
+                    let y_in =
+                        patch_cavity_admittance(&sch.substrate, *w_mm, *l_mm, *inset_mm, freq);
+                    stamp_shunt(&mut y, num_nodes, ns[0], y_in);
+                }
+                ComponentKind::Mdipole {
+                    arm_l_mm, arm_w_mm, ..
+                } => {
+                    let y_dip = dipole_admittance(&sch.substrate, *arm_l_mm, *arm_w_mm, freq);
+                    stamp_two_port_series(&mut y, num_nodes, ns[0], ns[1], y_dip);
+                }
+                ComponentKind::Mstub {
+                    w_mm,
+                    l_mm,
+                    shorted,
+                } => {
+                    let y_st = stub_admittance(&sch.substrate, *w_mm, *l_mm, *shorted, freq);
+                    stamp_shunt(&mut y, num_nodes, ns[0], y_st);
+                }
+                ComponentKind::CustomPart { part_id, params } => {
+                    if let Some(def) = lib.get(part_id)
+                        && !ns.is_empty()
+                    {
+                        let vars = def.build_vars(params, &sch.substrate);
+                        match &def.analytical_model {
+                            PartAnalyticalModel::PatchCavity {
+                                w_expr,
+                                l_expr,
+                                inset_expr,
+                            } => {
+                                let w = eval_expr(w_expr, &vars).max(0.5);
+                                let l = eval_expr(l_expr, &vars).max(0.5);
+                                let inset = eval_expr(inset_expr, &vars).max(0.0);
+                                let y_in =
+                                    patch_cavity_admittance(&sch.substrate, w, l, inset, freq);
+                                stamp_shunt(&mut y, num_nodes, ns[0], y_in);
+                            }
+                            PartAnalyticalModel::SeriesRlc {
+                                r_expr,
+                                l_nh_expr,
+                                c_pf_expr,
+                            } => {
+                                let r = eval_expr(r_expr, &vars).max(1e-4);
+                                let l_h = eval_expr(l_nh_expr, &vars).max(0.0) * 1e-9;
+                                let c_f = eval_expr(c_pf_expr, &vars).max(0.0) * 1e-12;
+                                let mut x = omega * l_h;
+                                if c_f > 1e-18 {
+                                    x -= 1.0 / (omega * c_f);
+                                }
+                                let y_s = C64::new(r, x).inv();
+                                if ns.len() >= 2 {
+                                    stamp_two_port_series(&mut y, num_nodes, ns[0], ns[1], y_s);
+                                } else {
+                                    stamp_shunt(&mut y, num_nodes, ns[0], y_s);
+                                }
+                            }
+                            PartAnalyticalModel::ShuntRlc {
+                                r_expr,
+                                l_nh_expr,
+                                c_pf_expr,
+                            } => {
+                                let r = eval_expr(r_expr, &vars);
+                                let l_h = eval_expr(l_nh_expr, &vars) * 1e-9;
+                                let c_f = eval_expr(c_pf_expr, &vars) * 1e-12;
+                                let mut y_tot = C64::ZERO;
+                                if r > 1e-6 {
+                                    y_tot += C64::new(1.0 / r, 0.0);
+                                }
+                                if l_h > 1e-15 {
+                                    y_tot += C64::new(0.0, omega * l_h).inv();
+                                }
+                                if c_f > 1e-18 {
+                                    y_tot += C64::new(0.0, omega * c_f);
+                                }
+                                stamp_shunt(&mut y, num_nodes, ns[0], y_tot);
+                            }
+                            PartAnalyticalModel::OpenStub { w_expr, l_expr } => {
+                                let w = eval_expr(w_expr, &vars).max(0.1);
+                                let l = eval_expr(l_expr, &vars).max(0.1);
+                                let y_st = stub_admittance(&sch.substrate, w, l, false, freq);
+                                stamp_shunt(&mut y, num_nodes, ns[0], y_st);
+                            }
+                            PartAnalyticalModel::ShortStub { w_expr, l_expr } => {
+                                let w = eval_expr(w_expr, &vars).max(0.1);
+                                let l = eval_expr(l_expr, &vars).max(0.1);
+                                let y_st = stub_admittance(&sch.substrate, w, l, true, freq);
+                                stamp_shunt(&mut y, num_nodes, ns[0], y_st);
+                            }
+                            PartAnalyticalModel::EmOnly => {}
+                        }
+                    }
                 }
                 ComponentKind::Resistor { ohms } => {
                     let g = 1.0 / ohms.max(1e-6);
@@ -385,6 +492,68 @@ pub fn simulate_fast(sch: &Schematic) -> SParamMatrix {
 fn stamp_shunt(y: &mut [C64], n: usize, node: usize, val: C64) {
     if node > 0 {
         y[(node - 1) * n + (node - 1)] += val;
+    }
+}
+
+/// Analytical transmission-line / cavity admittance of an inset-fed rectangular microstrip patch.
+fn patch_cavity_admittance(sub: &Substrate, w_mm: f64, l_mm: f64, inset_mm: f64, freq: f64) -> C64 {
+    let w = w_mm.max(0.5) * 1e-3;
+    let l = l_mm.max(0.5) * 1e-3;
+    let h = sub.h_mm.max(0.05) * 1e-3;
+    let er = sub.eps_r.max(1.0);
+
+    // Hammerstad effective permittivity + fringing extension ΔL
+    let eps_eff = 0.5 * (er + 1.0) + 0.5 * (er - 1.0) * (1.0 + 12.0 * h / w).powf(-0.5);
+    let delta_l =
+        h * 0.412 * ((eps_eff + 0.3) * (w / h + 0.264)) / ((eps_eff - 0.258) * (w / h + 0.8));
+    let l_eff = l + 2.0 * delta_l;
+    let f_res = gpuems_core::C0 / (2.0 * l_eff * eps_eff.sqrt());
+
+    // Edge radiation resistance R_edge ≈ 90 * (er^2 / (er - 1)) * (L / W)^2 (Balanis)
+    let r_edge = (90.0 * er * er / (er - 1.0).max(0.25) * (l / w).powi(2)).clamp(80.0, 500.0);
+    let y0_frac = (inset_mm * 1e-3 / l).clamp(0.0, 0.45);
+    let cos_t = (std::f64::consts::PI * y0_frac).cos();
+    let r_in = (r_edge * cos_t * cos_t).max(10.0);
+
+    // Total cavity quality factor (radiation + dielectric loss)
+    let q_rad = (gpuems_core::C0 * eps_eff.sqrt() / (4.0 * f_res * h)).clamp(12.0, 120.0);
+    let q_d = 1.0 / sub.tan_d.max(1e-4);
+    let q_tot = 1.0 / (1.0 / q_rad + 1.0 / q_d);
+
+    let g_in = 1.0 / r_in;
+    let rel = freq / f_res - f_res / freq.max(1.0);
+    C64::new(g_in, g_in * q_tot * rel)
+}
+
+/// Analytical printed half-wave dipole series admittance around first resonance.
+fn dipole_admittance(sub: &Substrate, arm_l_mm: f64, arm_w_mm: f64, freq: f64) -> C64 {
+    let eps_eff = 0.5 * (sub.eps_r.max(1.0) + 1.0);
+    let total_l = (2.0 * arm_l_mm.max(0.5)) * 1e-3;
+    let f_res = 0.475 * gpuems_core::C0 / (total_l * eps_eff.sqrt());
+    let q = (6.0 + 2.0 * (arm_l_mm / arm_w_mm.max(0.2)).ln().max(0.5)).clamp(5.0, 22.0);
+    let r_rad = 73.0 / eps_eff.powf(0.25);
+    let rel = freq / f_res - f_res / freq.max(1.0);
+    C64::new(r_rad, r_rad * q * rel).inv()
+}
+
+/// Analytical dispersive open- or short-circuited microstrip stub input admittance.
+fn stub_admittance(sub: &Substrate, w_mm: f64, l_mm: f64, shorted: bool, freq: f64) -> C64 {
+    let p = analyze_mlin(sub, w_mm.max(0.05), freq);
+    let len_m = l_mm.max(0.05) * 1e-3;
+    let gl = C64::new(p.alpha_np_m * len_m, p.beta_rad_m * len_m);
+    let sh = gl.sinh();
+    let ch = gl.cosh();
+    let y0 = C64::new(1.0 / p.z0.max(1e-3), 0.0);
+    if shorted {
+        if sh.norm_sq() < 1e-24 {
+            C64::new(1e3, 0.0)
+        } else {
+            y0 * (ch / sh)
+        }
+    } else if ch.norm_sq() < 1e-24 {
+        C64::new(1e3, 0.0)
+    } else {
+        y0 * (sh / ch)
     }
 }
 

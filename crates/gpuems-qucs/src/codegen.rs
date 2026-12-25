@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 
 use crate::microstrip::analyze_mlin;
+use crate::part::{PartGeomSpec, PartLibrary, eval_expr};
 use crate::schema::{ComponentKind, Schematic};
 
 /// Physical copper rectangle on `z = substrate.h_mm` [mm].
@@ -35,11 +36,34 @@ pub struct LayoutPort {
     pub excite: bool,
 }
 
+/// Physical 3D box from a custom JSON part (`z` in mm, `material` in copper/substrate/air).
+#[derive(Debug, Clone)]
+pub struct LayoutBox3d {
+    pub start: [f64; 3],
+    pub stop: [f64; 3],
+    pub material: String,
+    pub priority: i32,
+    pub label: String,
+}
+
+/// Physical 3D cylinder from a custom JSON part.
+#[derive(Debug, Clone)]
+pub struct LayoutCyl3d {
+    pub start: [f64; 3],
+    pub stop: [f64; 3],
+    pub radius: f64,
+    pub material: String,
+    pub label: String,
+}
+
 /// Complete physical PCB footprint synthesized from a `Schematic`.
 #[derive(Debug, Clone)]
 pub struct PhysicalLayout {
     pub boxes: Vec<LayoutBox>,
+    pub cutouts: Vec<LayoutBox>,
     pub vias: Vec<LayoutVia>,
+    pub boxes_3d: Vec<LayoutBox3d>,
+    pub cyls_3d: Vec<LayoutCyl3d>,
     pub ports: Vec<LayoutPort>,
     pub board_min: [f64; 2],
     pub board_max: [f64; 2],
@@ -47,6 +71,11 @@ pub struct PhysicalLayout {
 
 /// Synthesize a physical 2D/3D microstrip copper layout from a connected RF schematic.
 pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
+    build_physical_layout_with_parts(sch, &PartLibrary::default())
+}
+
+/// Synthesize a physical 2D/3D layout resolving any custom `*.part.json` definitions.
+pub fn build_physical_layout_with_parts(sch: &Schematic, lib: &PartLibrary) -> PhysicalLayout {
     // Build connectivity map between component pins (via wires & shared grid coords)
     let mut pt_map: HashMap<(i32, i32), usize> = HashMap::new();
     let mut get_pt = |p: (i32, i32)| -> usize {
@@ -55,7 +84,12 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
     };
     let mut comp_pins: Vec<Vec<usize>> = Vec::with_capacity(sch.components.len());
     for c in &sch.components {
-        comp_pins.push(c.pin_positions().into_iter().map(&mut get_pt).collect());
+        comp_pins.push(
+            c.pin_positions_with_lib(lib)
+                .into_iter()
+                .map(&mut get_pt)
+                .collect(),
+        );
     }
     let wire_ends: Vec<(usize, usize)> = sch
         .wires
@@ -126,7 +160,10 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
     }
 
     let mut boxes = Vec::new();
+    let mut cutouts = Vec::new();
     let mut vias = Vec::new();
+    let mut boxes_3d = Vec::new();
+    let mut cyls_3d = Vec::new();
     let mut ports = Vec::new();
 
     let dir_vec = |rot_deg: i32| -> (f64, f64) {
@@ -170,12 +207,12 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
             let (px, py) = (-dy, dx); // perpendicular (+90 deg CCW)
             let cnets = &comp_nets[ci];
 
-            match comp.kind {
+            match &comp.kind {
                 ComponentKind::Mlin { w_mm, l_mm } => {
                     let sign = if pin_idx == 0 { 1.0 } else { -1.0 };
-                    let ex = nx + sign * dx * l_mm;
-                    let ey = ny + sign * dy * l_mm;
-                    push_trace_box(&mut boxes, nx, ny, ex, ey, w_mm, &comp.designator);
+                    let ex = nx + sign * dx * *l_mm;
+                    let ey = ny + sign * dy * *l_mm;
+                    push_trace_box(&mut boxes, nx, ny, ex, ey, *w_mm, &comp.designator);
                     let other_net = cnets[1 - pin_idx];
                     if let std::collections::hash_map::Entry::Vacant(e) = net_pos.entry(other_net) {
                         e.insert((ex, ey));
@@ -183,7 +220,7 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
                     }
                 }
                 ComponentKind::Mstep { w1_mm, w2_mm } => {
-                    let w = w1_mm.max(w2_mm);
+                    let w = w1_mm.max(*w2_mm);
                     let step_l = 0.2;
                     let sign = if pin_idx == 0 { 1.0 } else { -1.0 };
                     let ex = nx + sign * dx * step_l;
@@ -197,8 +234,8 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
                 }
                 ComponentKind::Mgap { w1_mm, w2_mm, s_mm } => {
                     let sign = if pin_idx == 0 { 1.0 } else { -1.0 };
-                    let ex = nx + sign * dx * s_mm;
-                    let ey = ny + sign * dy * s_mm;
+                    let ex = nx + sign * dx * *s_mm;
+                    let ey = ny + sign * dy * *s_mm;
                     let _ = (w1_mm, w2_mm);
                     let other_net = cnets[1 - pin_idx];
                     if let std::collections::hash_map::Entry::Vacant(e) = net_pos.entry(other_net) {
@@ -207,6 +244,7 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
                     }
                 }
                 ComponentKind::Mbend { w_mm } | ComponentKind::Mmbend { w_mm, .. } => {
+                    let w_mm = *w_mm;
                     // Place square corner pad centered at junction; pin 0 enters along +dir, pin 1 exits along -perp
                     let (cx, cy, ox, oy) = if pin_idx == 0 {
                         let cx = nx + dx * (0.5 * w_mm);
@@ -236,7 +274,7 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
                     w3_mm,
                 } => {
                     let bw = w3_mm.max(0.4);
-                    let bh = w1_mm.max(w2_mm).max(0.4);
+                    let bh = w1_mm.max(*w2_mm).max(0.4);
                     let (cx, cy) = match pin_idx {
                         0 => (nx + dx * (0.5 * bw), ny + dy * (0.5 * bw)),
                         1 => (nx - dx * (0.5 * bw), ny - dy * (0.5 * bw)),
@@ -269,8 +307,8 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
                     w3_mm,
                     w4_mm,
                 } => {
-                    let bw = w2_mm.max(w4_mm).max(0.4);
-                    let bh = w1_mm.max(w3_mm).max(0.4);
+                    let bw = w2_mm.max(*w4_mm).max(0.4);
+                    let bh = w1_mm.max(*w3_mm).max(0.4);
                     let (cx, cy) = match pin_idx {
                         0 => (nx + dx * (0.5 * bw), ny + dy * (0.5 * bw)),
                         1 => (nx - px * (0.5 * bh), ny - py * (0.5 * bh)),
@@ -316,7 +354,7 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
                         y_a0,
                         x_a1,
                         y_a1,
-                        w_mm,
+                        *w_mm,
                         &format!("{}_A", comp.designator),
                     );
                     push_trace_box(
@@ -325,7 +363,7 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
                         y_b0,
                         x_b1,
                         y_b1,
-                        w_mm,
+                        *w_mm,
                         &format!("{}_B", comp.designator),
                     );
                     let pts = [(x_a0, y_a0), (x_a1, y_a1), (x_b0, y_b0), (x_b1, y_b1)];
@@ -351,12 +389,12 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
                     excite,
                 } => {
                     ports.push(LayoutPort {
-                        id: port_num,
-                        z0,
+                        id: *port_num,
+                        z0: *z0,
                         x: nx,
                         y: ny,
                         width: 0.6,
-                        excite,
+                        excite: *excite,
                     });
                 }
                 ComponentKind::Resistor { .. }
@@ -369,6 +407,215 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
                     if let std::collections::hash_map::Entry::Vacant(e) = net_pos.entry(other_net) {
                         e.insert((ex, ey));
                         queue.push_back(other_net);
+                    }
+                }
+                ComponentKind::Mpatch {
+                    w_mm,
+                    l_mm,
+                    inset_mm,
+                    gap_mm,
+                    feed_w_mm,
+                    feed_l_mm,
+                } => {
+                    let ox = nx + dx * *feed_l_mm;
+                    let oy = ny + dy * *feed_l_mm;
+                    let local_rects = [
+                        (-*feed_l_mm, -0.5 * *feed_w_mm, *inset_mm, 0.5 * *feed_w_mm),
+                        (0.0, -0.5 * *w_mm, *l_mm, -0.5 * *feed_w_mm - *gap_mm),
+                        (0.0, 0.5 * *feed_w_mm + *gap_mm, *l_mm, 0.5 * *w_mm),
+                        (*inset_mm, -0.5 * *w_mm, *l_mm, 0.5 * *w_mm),
+                    ];
+                    for (lx0, ly0, lx1, ly1) in local_rects {
+                        if lx1 > lx0 && ly1 > ly0 {
+                            push_rotated_rect(
+                                &mut boxes,
+                                ox,
+                                oy,
+                                dx,
+                                dy,
+                                lx0,
+                                ly0,
+                                lx1,
+                                ly1,
+                                &comp.designator,
+                            );
+                        }
+                    }
+                }
+                ComponentKind::Mdipole {
+                    arm_l_mm,
+                    arm_w_mm,
+                    gap_mm,
+                } => {
+                    let sign = if pin_idx == 0 { 1.0 } else { -1.0 };
+                    let ex = nx + sign * dx * *gap_mm;
+                    let ey = ny + sign * dy * *gap_mm;
+                    let mx = 0.5 * (nx + ex);
+                    let my = 0.5 * (ny + ey);
+                    push_rotated_rect(
+                        &mut boxes,
+                        mx,
+                        my,
+                        dx,
+                        dy,
+                        -0.5 * *gap_mm - *arm_l_mm,
+                        -0.5 * *arm_w_mm,
+                        -0.5 * *gap_mm,
+                        0.5 * *arm_w_mm,
+                        &comp.designator,
+                    );
+                    push_rotated_rect(
+                        &mut boxes,
+                        mx,
+                        my,
+                        dx,
+                        dy,
+                        0.5 * *gap_mm,
+                        -0.5 * *arm_w_mm,
+                        0.5 * *gap_mm + *arm_l_mm,
+                        0.5 * *arm_w_mm,
+                        &comp.designator,
+                    );
+                    let other_net = cnets[1 - pin_idx];
+                    if let std::collections::hash_map::Entry::Vacant(e) = net_pos.entry(other_net) {
+                        e.insert((ex, ey));
+                        queue.push_back(other_net);
+                    }
+                }
+                ComponentKind::Mstub {
+                    w_mm,
+                    l_mm,
+                    shorted,
+                } => {
+                    let ex = nx + dx * *l_mm;
+                    let ey = ny + dy * *l_mm;
+                    push_trace_box(&mut boxes, nx, ny, ex, ey, *w_mm, &comp.designator);
+                    if *shorted {
+                        vias.push(LayoutVia {
+                            x: ex,
+                            y: ey,
+                            radius: (0.3 * *w_mm).clamp(0.15, 0.45),
+                        });
+                    }
+                }
+                ComponentKind::CustomPart { part_id, params } => {
+                    if let Some(def) = lib.get(part_id) {
+                        let vars = def.build_vars(params, &sch.substrate);
+                        let pin_local = def
+                            .pins
+                            .get(pin_idx)
+                            .map(|p| (eval_expr(&p.phys_x, &vars), eval_expr(&p.phys_y, &vars)))
+                            .unwrap_or((0.0, 0.0));
+                        // Origin such that pin_local maps to (nx, ny)
+                        let (rx, ry) = rot_xy(pin_local.0, pin_local.1, dx, dy);
+                        let ox = nx - rx;
+                        let oy = ny - ry;
+
+                        for g in &def.geometry {
+                            match g {
+                                PartGeomSpec::CopperRect { x0, y0, x1, y1 } => {
+                                    push_rotated_rect(
+                                        &mut boxes,
+                                        ox,
+                                        oy,
+                                        dx,
+                                        dy,
+                                        eval_expr(x0, &vars),
+                                        eval_expr(y0, &vars),
+                                        eval_expr(x1, &vars),
+                                        eval_expr(y1, &vars),
+                                        &comp.designator,
+                                    );
+                                }
+                                PartGeomSpec::CopperCutout { x0, y0, x1, y1 } => {
+                                    push_rotated_rect(
+                                        &mut cutouts,
+                                        ox,
+                                        oy,
+                                        dx,
+                                        dy,
+                                        eval_expr(x0, &vars),
+                                        eval_expr(y0, &vars),
+                                        eval_expr(x1, &vars),
+                                        eval_expr(y1, &vars),
+                                        &comp.designator,
+                                    );
+                                }
+                                PartGeomSpec::Via { x, y, radius } => {
+                                    let (vx, vy) =
+                                        rot_xy(eval_expr(x, &vars), eval_expr(y, &vars), dx, dy);
+                                    vias.push(LayoutVia {
+                                        x: ox + vx,
+                                        y: oy + vy,
+                                        radius: eval_expr(radius, &vars).max(0.05),
+                                    });
+                                }
+                                PartGeomSpec::Box3d {
+                                    x0,
+                                    y0,
+                                    z0,
+                                    x1,
+                                    y1,
+                                    z1,
+                                    material,
+                                } => {
+                                    let (ax, ay) =
+                                        rot_xy(eval_expr(x0, &vars), eval_expr(y0, &vars), dx, dy);
+                                    let (bx, by) =
+                                        rot_xy(eval_expr(x1, &vars), eval_expr(y1, &vars), dx, dy);
+                                    let az = eval_expr(z0, &vars);
+                                    let bz = eval_expr(z1, &vars);
+                                    boxes_3d.push(LayoutBox3d {
+                                        start: [ox + ax.min(bx), oy + ay.min(by), az.min(bz)],
+                                        stop: [ox + ax.max(bx), oy + ay.max(by), az.max(bz)],
+                                        material: material.clone(),
+                                        priority: 12,
+                                        label: comp.designator.clone(),
+                                    });
+                                }
+                                PartGeomSpec::Cylinder3d {
+                                    x0,
+                                    y0,
+                                    z0,
+                                    x1,
+                                    y1,
+                                    z1,
+                                    radius,
+                                    material,
+                                } => {
+                                    let (ax, ay) =
+                                        rot_xy(eval_expr(x0, &vars), eval_expr(y0, &vars), dx, dy);
+                                    let (bx, by) =
+                                        rot_xy(eval_expr(x1, &vars), eval_expr(y1, &vars), dx, dy);
+                                    cyls_3d.push(LayoutCyl3d {
+                                        start: [ox + ax, oy + ay, eval_expr(z0, &vars)],
+                                        stop: [ox + bx, oy + by, eval_expr(z1, &vars)],
+                                        radius: eval_expr(radius, &vars).max(0.05),
+                                        material: material.clone(),
+                                        label: comp.designator.clone(),
+                                    });
+                                }
+                            }
+                        }
+
+                        // Propagate physical coordinates to any additional pins on this custom part
+                        for (other_pi, pspec) in def.pins.iter().enumerate() {
+                            if other_pi == pin_idx || other_pi >= cnets.len() {
+                                continue;
+                            }
+                            let (px_l, py_l) = (
+                                eval_expr(&pspec.phys_x, &vars),
+                                eval_expr(&pspec.phys_y, &vars),
+                            );
+                            let (prx, pry) = rot_xy(px_l, py_l, dx, dy);
+                            let other_net = cnets[other_pi];
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                net_pos.entry(other_net)
+                            {
+                                e.insert((ox + prx, oy + pry));
+                                queue.push_back(other_net);
+                            }
+                        }
                     }
                 }
                 ComponentKind::Mopen { .. } | ComponentKind::Gnd => {}
@@ -389,6 +636,12 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
         min_y = min_y.min(b.y0.min(b.y1));
         max_y = max_y.max(b.y0.max(b.y1));
     }
+    for b in &boxes_3d {
+        min_x = min_x.min(b.start[0].min(b.stop[0]));
+        max_x = max_x.max(b.start[0].max(b.stop[0]));
+        min_y = min_y.min(b.start[1].min(b.stop[1]));
+        max_y = max_y.max(b.start[1].max(b.stop[1]));
+    }
     for p in &ports {
         min_x = min_x.min(p.x - 1.0);
         max_x = max_x.max(p.x + 1.0);
@@ -404,11 +657,43 @@ pub fn build_physical_layout(sch: &Schematic) -> PhysicalLayout {
     let margin = (sch.substrate.h_mm * 5.0).max(4.0);
     PhysicalLayout {
         boxes,
+        cutouts,
         vias,
+        boxes_3d,
+        cyls_3d,
         ports,
         board_min: [min_x - margin, min_y - margin],
         board_max: [max_x + margin, max_y + margin],
     }
+}
+
+#[inline]
+fn rot_xy(x: f64, y: f64, dx: f64, dy: f64) -> (f64, f64) {
+    (x * dx - y * dy, x * dy + y * dx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_rotated_rect(
+    out: &mut Vec<LayoutBox>,
+    ox: f64,
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    lx0: f64,
+    ly0: f64,
+    lx1: f64,
+    ly1: f64,
+    label: &str,
+) {
+    let (ax, ay) = rot_xy(lx0, ly0, dx, dy);
+    let (bx, by) = rot_xy(lx1, ly1, dx, dy);
+    out.push(LayoutBox {
+        x0: ox + ax.min(bx),
+        y0: oy + ay.min(by),
+        x1: ox + ax.max(bx),
+        y1: oy + ay.max(by),
+        label: label.into(),
+    });
 }
 
 fn push_trace_box(
@@ -437,7 +722,12 @@ fn push_trace_box(
 
 /// Compile a `Schematic` into a clean, self-contained Luau script with graded auto-mesh!
 pub fn compile_to_luau(sch: &Schematic) -> (String, PhysicalLayout) {
-    let layout = build_physical_layout(sch);
+    compile_to_luau_with_parts(sch, &PartLibrary::default())
+}
+
+/// Compile a `Schematic` with custom JSON parts into a self-contained Luau script.
+pub fn compile_to_luau_with_parts(sch: &Schematic, lib: &PartLibrary) -> (String, PhysicalLayout) {
+    let layout = build_physical_layout_with_parts(sch, lib);
     let sub = &sch.substrate;
     let f_max_hz = sch.sweep.f_stop_ghz.max(1.0) * 1e9;
     let f0_hz = 0.5 * (sch.sweep.f_start_ghz + sch.sweep.f_stop_ghz) * 1e9;
@@ -552,6 +842,63 @@ pub fn compile_to_luau(sch: &Schematic) -> (String, PhysicalLayout) {
             "ems.box(\"copper\", {{ start = {{ {:.4}, {:.4}, h }}, stop = {{ {:.4}, {:.4}, h }}, priority = 10 }}) -- {}",
             b.x0, b.y0, b.x1, b.y1, b.label
         );
+    }
+
+    if !layout.cutouts.is_empty() {
+        let _ = writeln!(s);
+        let _ = writeln!(s, "-- Copper Cutouts / Slots");
+        for c in &layout.cutouts {
+            let _ = writeln!(
+                s,
+                "ems.box(\"substrate\", {{ start = {{ {:.4}, {:.4}, h }}, stop = {{ {:.4}, {:.4}, h }}, priority = 15 }}) -- cutout {}",
+                c.x0, c.y0, c.x1, c.y1, c.label
+            );
+        }
+    }
+
+    if !layout.boxes_3d.is_empty() || !layout.cyls_3d.is_empty() {
+        let _ = writeln!(s);
+        let _ = writeln!(s, "-- Custom 3D Part Primitives");
+        for b in &layout.boxes_3d {
+            let mat = if b.material == "substrate" {
+                "substrate"
+            } else {
+                "copper"
+            };
+            let _ = writeln!(
+                s,
+                "ems.box({:?}, {{ start = {{ {:.4}, {:.4}, {:.4} }}, stop = {{ {:.4}, {:.4}, {:.4} }}, priority = {} }}) -- {}",
+                mat,
+                b.start[0],
+                b.start[1],
+                b.start[2],
+                b.stop[0],
+                b.stop[1],
+                b.stop[2],
+                b.priority,
+                b.label
+            );
+        }
+        for c in &layout.cyls_3d {
+            let mat = if c.material == "substrate" {
+                "substrate"
+            } else {
+                "copper"
+            };
+            let _ = writeln!(
+                s,
+                "ems.cylinder({:?}, {{ start = {{ {:.4}, {:.4}, {:.4} }}, stop = {{ {:.4}, {:.4}, {:.4} }}, radius = {:.4}, priority = 12 }}) -- {}",
+                mat,
+                c.start[0],
+                c.start[1],
+                c.start[2],
+                c.stop[0],
+                c.stop[1],
+                c.stop[2],
+                c.radius,
+                c.label
+            );
+        }
     }
 
     if !layout.vias.is_empty() {

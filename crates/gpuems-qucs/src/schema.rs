@@ -1,4 +1,8 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+use crate::part::PartLibrary;
 
 /// Microstrip dielectric & metal substrate definition (Qucs `MSUB` equivalent).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +99,33 @@ pub enum ComponentKind {
     Mopen {
         w_mm: f64,
     },
+    /// Inset-fed rectangular microstrip patch antenna.
+    Mpatch {
+        w_mm: f64,
+        l_mm: f64,
+        inset_mm: f64,
+        gap_mm: f64,
+        feed_w_mm: f64,
+        feed_l_mm: f64,
+    },
+    /// Printed half-wave dipole radiating element.
+    Mdipole {
+        arm_l_mm: f64,
+        arm_w_mm: f64,
+        gap_mm: f64,
+    },
+    /// Open or via-shorted microstrip matching stub.
+    Mstub {
+        w_mm: f64,
+        l_mm: f64,
+        shorted: bool,
+    },
+    /// Extensible user-defined RF / antenna part loaded from `*.part.json`.
+    CustomPart {
+        part_id: String,
+        #[serde(default)]
+        params: BTreeMap<String, f64>,
+    },
     Resistor {
         ohms: f64,
     },
@@ -125,6 +156,10 @@ impl ComponentKind {
             Self::Mgap { .. } => "MGAP",
             Self::Mvia { .. } => "MVIA",
             Self::Mopen { .. } => "MOPEN",
+            Self::Mpatch { .. } => "MPATCH",
+            Self::Mdipole { .. } => "MDIPOLE",
+            Self::Mstub { .. } => "MSTUB",
+            Self::CustomPart { .. } => "CUSTOM",
             Self::Resistor { .. } => "R",
             Self::Inductor { .. } => "L",
             Self::Capacitor { .. } => "C",
@@ -134,7 +169,7 @@ impl ComponentKind {
     }
 
     pub fn summary(&self) -> String {
-        match *self {
+        match self {
             Self::Mlin { w_mm, l_mm } => format!("W={w_mm:.2} L={l_mm:.2}"),
             Self::Mtee {
                 w1_mm,
@@ -149,6 +184,12 @@ impl ComponentKind {
             Self::Mgap { s_mm, .. } => format!("S={s_mm:.2}"),
             Self::Mvia { d_mm } => format!("D={d_mm:.2}"),
             Self::Mopen { w_mm } => format!("W={w_mm:.2}"),
+            Self::Mpatch { w_mm, l_mm, .. } => format!("{w_mm:.1}x{l_mm:.1}"),
+            Self::Mdipole { arm_l_mm, .. } => format!("2x{arm_l_mm:.1}mm"),
+            Self::Mstub { l_mm, shorted, .. } => {
+                format!("L={l_mm:.1} {}", if *shorted { "SC" } else { "OC" })
+            }
+            Self::CustomPart { part_id, .. } => part_id.clone(),
             Self::Resistor { ohms } => format!("{ohms:.1} Ω"),
             Self::Inductor { nh } => format!("{nh:.2} nH"),
             Self::Capacitor { pf } => format!("{pf:.2} pF"),
@@ -163,6 +204,7 @@ impl ComponentKind {
             Self::Mlin { .. }
             | Self::Mstep { .. }
             | Self::Mgap { .. }
+            | Self::Mdipole { .. }
             | Self::Resistor { .. }
             | Self::Inductor { .. }
             | Self::Capacitor { .. } => &[(-2, 0), (2, 0)],
@@ -170,6 +212,7 @@ impl ComponentKind {
             Self::Mtee { .. } => &[(-2, 0), (2, 0), (0, 2)],
             Self::Mcross { .. } => &[(-2, 0), (0, -2), (2, 0), (0, 2)],
             Self::Mcoupled { .. } => &[(-2, -1), (2, -1), (-2, 1), (2, 1)],
+            Self::Mpatch { .. } | Self::Mstub { .. } | Self::CustomPart { .. } => &[(-2, 0)],
             Self::Mvia { .. } | Self::Mopen { .. } | Self::Port { .. } | Self::Gnd => &[(0, 0)],
         }
     }
@@ -188,13 +231,29 @@ pub struct ComponentInst {
 }
 
 impl ComponentInst {
-    /// World schematic grid coordinates of each pin after rotation.
+    /// World schematic grid coordinates of each pin after rotation (using built-in pin table).
     pub fn pin_positions(&self) -> Vec<(i32, i32)> {
+        self.pin_positions_with_lib(&PartLibrary::default())
+    }
+
+    /// World schematic grid coordinates of each pin after rotation (resolving custom JSON parts).
+    pub fn pin_positions_with_lib(&self, lib: &PartLibrary) -> Vec<(i32, i32)> {
         let r = self.rot_deg.rem_euclid(360);
-        self.kind
-            .local_pins()
-            .iter()
-            .map(|&(dx, dy)| {
+        let local: Vec<(i32, i32)> = match &self.kind {
+            ComponentKind::CustomPart { part_id, .. } => {
+                if let Some(def) = lib.get(part_id)
+                    && !def.pins.is_empty()
+                {
+                    def.pins.iter().map(|p| (p.grid_dx, p.grid_dy)).collect()
+                } else {
+                    vec![(-2, 0)]
+                }
+            }
+            _ => self.kind.local_pins().to_vec(),
+        };
+        local
+            .into_iter()
+            .map(|(dx, dy)| {
                 let (rx, ry) = match r {
                     90 => (-dy, dx),
                     180 => (-dx, -dy),
