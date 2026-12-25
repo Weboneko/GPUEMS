@@ -359,6 +359,38 @@ pub fn decode_surrogate_s11(pred: &[f32], goal: &FitnessGoal) -> (Vec<f64>, Vec<
     (freqs, s11_db)
 }
 
+/// Reconstruct a normalized dimensionless `FitnessGoal` (with `f_ref = 1.0 GHz`) directly from a
+/// `COND_DIM` vector so offline Tandem Generator training optimizes each sample's exact target bands.
+pub fn decode_dimensionless_goal(cond: &[f32; COND_DIM]) -> FitnessGoal {
+    let sweep_lo = (cond[6] as f64).clamp(0.2, 1.5);
+    let sweep_hi = (cond[7] as f64).max(sweep_lo + 0.2);
+    let mut bands = Vec::new();
+    for bi in 0..3 {
+        let off = 8 + bi * 4;
+        if cond[off + 3] > 0.5 {
+            let f_start = (cond[off] as f64).clamp(sweep_lo, sweep_hi);
+            let f_stop = (cond[off + 1] as f64).clamp(f_start + 0.005, sweep_hi + 0.1);
+            let target_s11 = (cond[off + 2] as f64 * -40.0).clamp(-35.0, -6.0);
+            bands.push(BandTarget {
+                f_start_ghz: f_start,
+                f_stop_ghz: f_stop,
+                target_s11_db: target_s11,
+            });
+        }
+    }
+    if bands.is_empty() {
+        bands.push(BandTarget::single_freq(1.0, 0.02, -18.0));
+    }
+    FitnessGoal {
+        bands,
+        sweep_start_ghz: sweep_lo,
+        sweep_stop_ghz: sweep_hi,
+        target_theta_deg: (cond[20] as f64 * 90.0).clamp(0.0, 75.0),
+        target_phi_deg: (cond[21] as f64 * 360.0).rem_euclid(360.0),
+        ..FitnessGoal::for_center_ghz(1.0)
+    }
+}
+
 /// Binary `res x res` planar copper mask representing a manufacturable PCB radiator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopperGrid {
@@ -885,13 +917,21 @@ impl CopperGrid {
         let mut g = Self::empty(n);
         let family = family_hint % 8;
 
+        // Analytical half-wave microstrip patch length & width in pixel coordinates (with fringing)
+        let lam_g = spec.lambda_g_mm(spec.f0_ghz);
+        let (px_x, px_y) = spec.pixel_size_mm();
+        let res_l_mm = (0.47 * lam_g - 0.8 * spec.h_mm).max(2.0 * px_y);
+        let res_w_mm = (0.56 * lam_g).max(2.0 * px_x);
+        let res_l_px = ((res_l_mm / px_y.max(1e-6)).round() as usize).clamp(4, n - 2);
+        let res_w_px = ((res_w_mm / px_x.max(1e-6)).round() as usize).clamp(4, n - 2);
+
         match family {
             0 => {
-                // Classic rectangular microstrip patch with randomized electrical dimensions
-                let w_frac = rng.range_f64(0.35, 0.85);
-                let h_frac = rng.range_f64(0.35, 0.85);
-                let pw = ((n as f64 * w_frac).round() as usize).clamp(4, n);
-                let ph = ((n as f64 * h_frac).round() as usize).clamp(4, n);
+                // Resonant-centered microstrip patch (sweeping ±20% around analytical lambda_g/2)
+                let pw = ((res_w_px as f64 * rng.range_f64(0.80, 1.22)).round() as usize)
+                    .clamp(4, n - 2);
+                let ph = ((res_l_px as f64 * rng.range_f64(0.84, 1.18)).round() as usize)
+                    .clamp(4, n - 2);
                 let x0 = (n - pw) / 2;
                 let y0 = rng.range_usize(0, (n - ph).min(4) + 1);
                 g.fill_rect(x0, y0, x0 + pw, (y0 + ph).min(n), true);
@@ -902,14 +942,17 @@ impl CopperGrid {
                 }
             }
             1 => {
-                // Inset-fed rectangular patch (50 Ohm impedance-matched notch)
-                let pw = rng.range_usize(n / 2, n - 2);
-                let ph = rng.range_usize(n / 2, n - 2);
+                // Inset-fed resonant patch (50 Ohm impedance-matched notch ~20-42% of patch length)
+                let pw = ((res_w_px as f64 * rng.range_f64(0.85, 1.20)).round() as usize)
+                    .clamp(6, n - 2);
+                let ph = ((res_l_px as f64 * rng.range_f64(0.88, 1.15)).round() as usize)
+                    .clamp(6, n - 2);
                 let x0 = (n - pw) / 2;
                 g.fill_rect(x0, 0, x0 + pw, ph, true);
                 let fw = spec.feed_anchor_pixels();
-                let notch_w = rng.range_usize(1, (n / 10).max(2) + 1);
-                let notch_h = rng.range_usize(ph / 6, (ph / 2).max(ph / 6 + 1));
+                let notch_w = rng.range_usize(1, (n / 12).max(2) + 1);
+                let notch_h = ((ph as f64 * rng.range_f64(0.20, 0.42)).round() as usize)
+                    .clamp(2, ph.saturating_sub(2).max(2));
                 let cx = n / 2;
                 let left_end = cx.saturating_sub(fw / 2);
                 let right_start = (cx + fw.div_ceil(2)).min(n);
@@ -929,9 +972,11 @@ impl CopperGrid {
                 );
             }
             2 => {
-                // Wideband U-slot / E-slot patch
-                let pw = rng.range_usize((n * 3) / 5, n - 2);
-                let ph = rng.range_usize((n * 3) / 5, n - 2);
+                // Wideband U-slot / E-slot resonant patch
+                let pw = ((res_w_px as f64 * rng.range_f64(0.90, 1.25)).round() as usize)
+                    .clamp(8, n - 2);
+                let ph = ((res_l_px as f64 * rng.range_f64(0.90, 1.20)).round() as usize)
+                    .clamp(8, n - 2);
                 let x0 = (n - pw) / 2;
                 g.fill_rect(x0, 0, x0 + pw, ph, true);
                 let sw = rng.range_usize(1, 3);

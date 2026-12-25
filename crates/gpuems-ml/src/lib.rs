@@ -28,8 +28,8 @@ pub use loopback::{
 pub use nn::{AdamWConfig, MemoryBudget, MlRng};
 pub use physics::{
     COND_DIM, CopperGrid, DEFAULT_GRID_RES, LATENT_DIM, PlanarAntennaSpec, S11_BINS, SURR_OUT_DIM,
-    SymmetryMode, decode_surrogate_s11, differentiable_rf_fitness, encode_fdtd_target,
-    sample_generalized_spec,
+    SymmetryMode, decode_dimensionless_goal, decode_surrogate_s11, differentiable_rf_fitness,
+    encode_fdtd_target, sample_generalized_spec,
 };
 pub use surrogate::{EnsemblePrediction, ForwardSurrogate, SurrogateEnsemble};
 
