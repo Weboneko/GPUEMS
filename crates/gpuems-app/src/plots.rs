@@ -39,6 +39,17 @@ impl Default for SParamPlotView {
 
 impl SParamPlotView {
     pub fn ui(&mut self, ui: &mut egui::Ui, matrix: Option<&SParamMatrix>, title: &str) {
+        self.ui_with_baseline(ui, matrix, None, title);
+    }
+
+    /// Render S-Parameters + Smith Chart with an optional Baseline overlay (drawn as dashed muted gray).
+    pub fn ui_with_baseline(
+        &mut self,
+        ui: &mut egui::Ui,
+        matrix: Option<&SParamMatrix>,
+        baseline: Option<&SParamMatrix>,
+        title: &str,
+    ) {
         Frame::new()
             .fill(BG)
             .stroke(Stroke::new(1.0, BORDER))
@@ -60,6 +71,14 @@ impl SParamPlotView {
                             .color(TEXT_MUTED)
                             .small(),
                         );
+                        if baseline.is_some() {
+                            ui.separator();
+                            ui.label(
+                                RichText::new("SOLID = SELECTED  |  DASHED = BASELINE")
+                                    .color(TEXT_MUTED)
+                                    .small(),
+                            );
+                        }
                         if m.num_ports > 1 {
                             ui.separator();
                             let col = self.excited_col.min(m.num_ports - 1);
@@ -106,16 +125,22 @@ impl SParamPlotView {
                     let smith_w = (avail.x * 0.38).clamp(180.0, 340.0);
                     let cart_w = (avail.x - smith_w - 8.0).max(160.0);
                     ui.horizontal_top(|ui| {
-                        self.paint_cartesian(ui, m, Vec2::new(cart_w, avail.y));
-                        self.paint_smith(ui, m, Vec2::new(smith_w, avail.y));
+                        self.paint_cartesian(ui, m, baseline, Vec2::new(cart_w, avail.y));
+                        self.paint_smith(ui, m, baseline, Vec2::new(smith_w, avail.y));
                     });
                 } else {
-                    self.paint_cartesian(ui, m, avail);
+                    self.paint_cartesian(ui, m, baseline, avail);
                 }
             });
     }
 
-    fn paint_cartesian(&self, ui: &mut egui::Ui, m: &SParamMatrix, size: Vec2) {
+    fn paint_cartesian(
+        &self,
+        ui: &mut egui::Ui,
+        m: &SParamMatrix,
+        baseline: Option<&SParamMatrix>,
+        size: Vec2,
+    ) {
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
         let p = ui.painter().with_clip_rect(rect);
 
@@ -189,6 +214,28 @@ impl SParamPlotView {
         let trace_count = m.num_ports.min(self.max_traces);
         let mut legend_x = plot.left() + 4.0;
 
+        // Optional dashed baseline overlay (behind active traces)
+        if let Some(bm) = baseline
+            && col < bm.num_ports
+            && !bm.freqs_hz.is_empty()
+        {
+            let b_traces = bm.num_ports.min(self.max_traces);
+            let base_stroke = Stroke::new(1.3, Color32::from_rgb(0x78, 0x78, 0x78));
+            for row in 0..b_traces {
+                let mut pts = Vec::with_capacity(bm.freqs_hz.len());
+                for (fi, &f) in bm.freqs_hz.iter().enumerate() {
+                    let db = bm.mag_db(fi, row, col).clamp(db_min, db_max);
+                    let nx = ((f - f0) / (f1 - f0)) as f32;
+                    let ny = ((db_max - db) / (db_max - db_min)) as f32;
+                    pts.push(Pos2::new(
+                        plot.left() + nx * plot.width(),
+                        plot.top() + ny * plot.height(),
+                    ));
+                }
+                paint_dashed_polyline(&p, &pts, base_stroke, 5.0, 4.0);
+            }
+        }
+
         for row in 0..trace_count {
             let color = TRACE_COLORS[row % TRACE_COLORS.len()];
             let mut pts = Vec::with_capacity(m.freqs_hz.len());
@@ -232,7 +279,13 @@ impl SParamPlotView {
             let f_ghz = m.freqs_hz[fi] * 1e-9;
             let s11_db = m.mag_db(fi, col, col);
             let mut readout = format!("f={f_ghz:.3} GHz | S{},{}={s11_db:.1} dB", col + 1, col + 1);
-            if m.num_ports > 1 {
+            if let Some(bm) = baseline
+                && col < bm.num_ports
+                && fi < bm.freqs_hz.len()
+            {
+                let b_db = bm.mag_db(fi, col, col);
+                readout.push_str(&format!(" (base {b_db:.1}, Δ{:+.1})", s11_db - b_db));
+            } else if m.num_ports > 1 {
                 let other = usize::from(col == 0);
                 let s21_db = m.mag_db(fi, other, col);
                 readout.push_str(&format!(" | S{},{}={s21_db:.1} dB", other + 1, col + 1));
@@ -247,7 +300,13 @@ impl SParamPlotView {
         }
     }
 
-    fn paint_smith(&self, ui: &mut egui::Ui, m: &SParamMatrix, size: Vec2) {
+    fn paint_smith(
+        &self,
+        ui: &mut egui::Ui,
+        m: &SParamMatrix,
+        baseline: Option<&SParamMatrix>,
+        size: Vec2,
+    ) {
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
         let p = ui.painter().with_clip_rect(rect);
 
@@ -293,8 +352,36 @@ impl SParamPlotView {
             p.add(egui::Shape::line(arc_pts, grid_s));
         }
 
-        // Plot reflection coefficient S_{col, col}
+        // Plot optional baseline Smith trajectory behind active curve
         let col = self.excited_col.min(m.num_ports.saturating_sub(1));
+        if let Some(bm) = baseline
+            && col < bm.num_ports
+            && !bm.freqs_hz.is_empty()
+        {
+            let mut bcurve = Vec::with_capacity(bm.freqs_hz.len());
+            for fi in 0..bm.freqs_hz.len() {
+                let (re, im) = bm.get(fi, col, col);
+                let mag = (re * re + im * im).sqrt();
+                let (re_c, im_c) = if mag > 1.05 {
+                    (re / mag * 1.05, im / mag * 1.05)
+                } else {
+                    (re, im)
+                };
+                bcurve.push(Pos2::new(
+                    c.x + re_c as f32 * r_max,
+                    c.y - im_c as f32 * r_max,
+                ));
+            }
+            paint_dashed_polyline(
+                &p,
+                &bcurve,
+                Stroke::new(1.3, Color32::from_rgb(0x78, 0x78, 0x78)),
+                4.0,
+                3.5,
+            );
+        }
+
+        // Plot reflection coefficient S_{col, col}
         let mut curve = Vec::with_capacity(m.freqs_hz.len());
         for fi in 0..m.freqs_hz.len() {
             let (re, im) = m.get(fi, col, col);
@@ -351,19 +438,37 @@ impl SParamPlotView {
 
 /// 2D E-plane & H-plane polar far-field directivity plot (`dBi`).
 pub fn farfield_polar_ui(ui: &mut egui::Ui, pattern: Option<&gpuems_gpu::FarFieldPattern>) {
+    farfield_polar_ui_with_baseline(ui, pattern, None);
+}
+
+/// 2D E-plane & H-plane polar far-field directivity plot with optional Baseline dashed overlay.
+pub fn farfield_polar_ui_with_baseline(
+    ui: &mut egui::Ui,
+    pattern: Option<&gpuems_gpu::FarFieldPattern>,
+    baseline: Option<&gpuems_gpu::FarFieldPattern>,
+) {
     Frame::new()
         .fill(BG)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("FAR-FIELD RADIATION PATTERN (NF2FF)").color(ACCENT));
                 if let Some(p) = pattern {
                     ui.separator();
+                    let delta = baseline
+                        .map(|b| {
+                            format!(
+                                " (base {:.2}, Δ{:+.2} dBi)",
+                                b.peak_dbi,
+                                p.peak_dbi - b.peak_dbi
+                            )
+                        })
+                        .unwrap_or_default();
                     ui.label(
                         RichText::new(format!(
-                            "f = {:.3} GHz | Peak Directivity = {:.2} dBi | P_rad = {:.3e}",
+                            "f = {:.3} GHz | Peak = {:.2} dBi{delta} | P_rad = {:.3e}",
                             p.freq_hz * 1e-9,
                             p.peak_dbi,
                             p.total_radiated_power,
@@ -397,6 +502,10 @@ pub fn farfield_polar_ui(ui: &mut egui::Ui, pattern: Option<&gpuems_gpu::FarFiel
             let half_w = ((avail.x - 10.0) * 0.5).max(120.0);
             let e_cut = pat.e_plane_cut_dbi();
             let h_cut = pat.h_plane_cut_dbi();
+            let base_e = baseline.map(|b| b.e_plane_cut_dbi());
+            let base_h = baseline.map(|b| b.h_plane_cut_dbi());
+            let scale_peak = baseline
+                .map_or(pat.peak_dbi, |b| pat.peak_dbi.max(b.peak_dbi));
 
             ui.horizontal_top(|ui| {
                 paint_polar_cut(
@@ -404,7 +513,8 @@ pub fn farfield_polar_ui(ui: &mut egui::Ui, pattern: Option<&gpuems_gpu::FarFiel
                     Vec2::new(half_w, avail.y),
                     "E-PLANE (PHI = 0 DEG)",
                     &e_cut,
-                    pat.peak_dbi,
+                    base_e.as_deref(),
+                    scale_peak,
                     ACCENT,
                 );
                 paint_polar_cut(
@@ -412,7 +522,8 @@ pub fn farfield_polar_ui(ui: &mut egui::Ui, pattern: Option<&gpuems_gpu::FarFiel
                     Vec2::new(half_w, avail.y),
                     "H-PLANE (PHI = 90 DEG)",
                     &h_cut,
-                    pat.peak_dbi,
+                    base_h.as_deref(),
+                    scale_peak,
                     Color32::from_rgb(0x4f, 0xc3, 0xf7),
                 );
             });
@@ -424,6 +535,7 @@ fn paint_polar_cut(
     size: Vec2,
     title: &str,
     cut: &[(f64, f64)],
+    base_cut: Option<&[(f64, f64)]>,
     peak_dbi: f64,
     trace_color: Color32,
 ) {
@@ -477,6 +589,23 @@ fn paint_polar_cut(
         }
     }
 
+    if let Some(bc) = base_cut {
+        let mut bpts = Vec::with_capacity(bc.len());
+        for &(theta, dbi) in bc {
+            let norm = ((dbi - db_floor) / db_span).clamp(0.0, 1.0) as f32;
+            let rad = norm * r_max;
+            let a = theta as f32;
+            bpts.push(Pos2::new(c.x + a.sin() * rad, c.y - a.cos() * rad));
+        }
+        paint_dashed_polyline(
+            &p,
+            &bpts,
+            Stroke::new(1.4, Color32::from_rgb(0x78, 0x78, 0x78)),
+            4.5,
+            3.5,
+        );
+    }
+
     let mut pts = Vec::with_capacity(cut.len());
     for &(theta, dbi) in cut {
         let norm = ((dbi - db_floor) / db_span).clamp(0.0, 1.0) as f32;
@@ -486,5 +615,46 @@ fn paint_polar_cut(
     }
     if pts.len() >= 2 {
         p.add(egui::Shape::line(pts, Stroke::new(2.0, trace_color)));
+    }
+}
+
+/// Draw a dashed polyline using crisp 0px screen-space segments.
+fn paint_dashed_polyline(
+    painter: &egui::Painter,
+    pts: &[Pos2],
+    stroke: Stroke,
+    dash_len: f32,
+    gap_len: f32,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let period = (dash_len + gap_len).max(1.0);
+    let mut dist = 0.0f32;
+    for w in pts.windows(2) {
+        let a = w[0];
+        let b = w[1];
+        let seg = b - a;
+        let len = seg.length();
+        if len < 1e-4 {
+            continue;
+        }
+        let dir = seg / len;
+        let mut pos = 0.0f32;
+        while pos < len {
+            let phase = dist % period;
+            if phase < dash_len {
+                let rem = (dash_len - phase).min(len - pos);
+                let p0 = a + dir * pos;
+                let p1 = a + dir * (pos + rem);
+                painter.line_segment([p0, p1], stroke);
+                pos += rem;
+                dist += rem;
+            } else {
+                let skip = (period - phase).min(len - pos);
+                pos += skip;
+                dist += skip;
+            }
+        }
     }
 }

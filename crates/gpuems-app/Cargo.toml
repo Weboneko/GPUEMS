@@ -14,8 +14,7 @@ gpuems-lua = { path = "../gpuems-lua" }
 gpuems-gpu = { path = "../gpuems-gpu" }
 gpuems-openems = { path = "../gpuems-openems" }
 gpuems-qucs = { path = "../gpuems-qucs" }
-gpuems-evo = { path = "../gpuems-evo" }
-gpuems-ml = { path = "../gpuems-ml" }
+gpuems-opt = { path = "../gpuems-opt" }
 eframe.workspace = true
 bytemuck.workspace = true
 serde.workspace = true

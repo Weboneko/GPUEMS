@@ -12,7 +12,7 @@ Licensed under **Apache-2.0** (strictly isolated from GPL-3.0 OpenEMS/CSXCAD via
 ```bash
 cargo run --release -p gpuems-app
 ```
-Use the top-bar mode switch **`[ PROJECTS | SCHEMATIC | 3D EM | SYNTHESIS ]`** (with compact `PROJECT`, `EDIT`, `SOLVER`, `EXPORT` dropdown menus and a dedicated bottom status bar):
+Use the top-bar mode switch **`[ PROJECTS | SCHEMATIC | 3D EM | OPTIMIZE ]`** (with compact `PROJECT`, `EDIT`, `SOLVER`, `EXPORT` dropdown menus and a dedicated bottom status bar):
 - **`PROJECTS` Hub**: Workspace folder scanner (`*.gpuems.json`), recent projects, `+ NEW PROJECT`, project duplication, multi-variant script switching, and project-local `parts/*.part.json` discovery (includes `examples/dipole/`, `examples/manager_tree_5g8/`, and `examples/patch_array_4x4_5g8/`).
 - **`3D EM` Mode**:
   - **Left pane**: Sandboxed Luau script editor (`Ctrl+Enter` compile & run, `Ctrl+S` save, `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` undo/redo, variant switcher when a project defines variants).
@@ -26,10 +26,15 @@ Use the top-bar mode switch **`[ PROJECTS | SCHEMATIC | 3D EM | SYNTHESIS ]`** (
   - Drag-to-place categorized visual vector preview palette (`ANTENNA`: `MPATCH`, `MDIPOLE`, `MSTUB`; `MICROSTRIP`: `MLIN`, `MTEE`, `MCROSS`, `MBEND`, `MMBEND`, `MSTEP`, `MCOUPLED`, `MGAP`, `MVIA`, `MOPEN`; `LUMPED`: `Pac`, `GND`, `R`, `L`, `C`; `JSON`: custom `*.part.json` project parts) with live grid-snapped ghost previews (`R` rotates mid-drag) + LineCalc microstrip synthesizer + `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` undo/redo with drag coalescing.
   - **Live `<2 ms` Fast Preview**: Instant Hammerstad–Jensen / Kirschning–Jansen analytical MNA S-parameter & Smith chart sweep + 2D copper footprint preview as you drag sliders or edit dimensions.
   - **1-Click `COMPILE -> 3D EM` & PCB CAM Export**: Generates clean parametric Luau geometry + graded FDTD mesh + lumped ports for full-wave GPU verification, and exports manufacturing-ready **RS-274X Gerber + Excellon drill** packages or **KiCad `.kicad_pcb`** files (plus Touchstone `.sNp`) from either Schematic Mode or 3D EM planar scenes.
-- **`SYNTHESIS` Mode (In-House ML Antenna Loopback + Parametric Luau Tuning)**:
-  - **ML Loopback (Planar `32×32` Synthesis)**: Pure-Rust neural engine (`gpuems-ml`, strictly capped `<= 2 GB` RAM) featuring dimensionless scale-invariant physics normalization (~0.4–77 GHz across arbitrary PCB substrates), a 4-member CoordConv + FiLM Forward Surrogate Ensemble, and a Conditional Tandem Inverse Generator with differentiable UCB refinement. Supports `<50 ms` **1-Shot Instant** generation from a generalized `.gpuml` blob, closed-loop GPU FDTD **Test-Time Online Adaptation**, probability heatmap inspection, and 1-click export to Luau, RS-274X Gerber, and KiCad `.kicad_pcb`.
-  - **Offline Pre-Trainer CLI (`gpuems-train`)**: Generate generalized GPU FDTD `.gpuds` datasets and train finished `.gpuml` (`fp16`) generalized model blobs (`cargo run --release -p gpuems-ml --bin gpuems-train -- --help`).
-  - **Parametric Luau Optimizer**: Declare tunable variables with `ems.param("PATCH_L", 13.44, { min = 11.5, max = 15.5, unit = "mm" })` and optimize any existing Luau antenna script using **Differential Evolution (`DE/current-to-best/1`)** or **Diagonal CMA-ES** with 1-click source patching.
+- **`OPTIMIZE` Mode (Commercial-Grade Parametric Luau Optimizer & Sweep Suite)**:
+  - **4 Pure-Rust Solvers (`gpuems-opt`)**:
+    - **TuRBO GP (Bayesian Optimization)**: Anisotropic Matérn-5/2 ARD Gaussian Process with adaptive trust region, Expected Improvement + Thompson Sampling, and constraint-aware feasibility weighting (`< 5 MB` RAM, converges in 15–40 FDTD runs).
+    - **Full-Covariance CMA-ES**: Hansen `(μ/μ_w, λ)` CMA-ES with `p_σ`, `p_c`, rank-1 + rank-μ covariance adaptation, and Jacobi eigendecomposition for strongly coupled RF parameters.
+    - **Differential Evolution (`DE/current-to-best/1/bin`)** with stratified LHS initialization and boundary reflection.
+    - **Local Fine-Mesh Polish**: Bounded Nelder-Mead Simplex & Adaptive Coordinate Pattern Search (exact for discrete `step`-snapped dimensions).
+  - **Luau Parametric & DRC API**: Declare tunable variables with `ems.param("PATCH_L", 13.62, { min = 11.5, max = 16.0, step = 0.05, log = false, unit = "mm" })` and zero-cost pre-FDTD geometry/clearance constraints via `ems.constraint("inset_limit", 0.45 * L - inset)`.
+  - **Multi-Band, Multi-Port & 3D Far-Field Objectives**: Optimize multi-band $S_{11}$, `-10 dB` bandwidth, multi-port $S_{ij}$ insertion loss / isolation / amplitude balance / circular phase balance, and 3D directivity / beam squint / SLL / F-B ratio.
+  - **Automated Multi-Fidelity Pipeline & Live Comparison**: Runs `Baseline (Fine) → Coarse Screen → Auto Top-K Fine Verification → Fine-Mesh Local Polish`, with **Baseline-vs-Champion overlays** on S-Parameters, Smith Chart, and Far-Field polar plots, side-by-side Parameter Diff + **Sensitivity Tornado**, interactive **Pareto Explorer**, **1D/2D Parametric Sweep** heatmaps, resumable JSON checkpoints, CSV export, and 1-click `APPLY -> 3D EM` (with `UNDO APPLY`).
 
 ### Run the Release GPU Throughput Benchmark
 ```bash
@@ -64,9 +69,8 @@ GPUEMS/
     ├── gpuems-gpu/         # SolverBackend trait, Rayon CPU ref, CubeCL kernels (CUDA/WGPU/HIP), V/I ports, GPU Huygens NF2FF
     ├── gpuems-openems/     # CSX XML, VTK .vtr, Touchstone .sNp, RS-274X Gerber/Excellon & KiCad .kicad_pcb export, openEMS CLI runner
     ├── gpuems-qucs/        # Clean-room RF schematic model, <2 ms analytical MNA S-param solver, LineCalc, Luau codegen
-    ├── gpuems-evo/         # Parametric Luau optimizer (DE/CMA-ES on ems.param) & shared coarse-to-fine FDTD evaluator/fitness
-    ├── gpuems-ml/          # Pure-Rust in-house ML engine: 4x CoordConv+FiLM Surrogate, Tandem Generator, .gpuml blob, FDTD loopback & gpuems-train CLI
-    └── gpuems-app/         # wgpu + egui desktop app (2D/3D viewport, S-params, Far-Field, Schematic, Synthesis; #212121/#ffab40/0px)
+    ├── gpuems-opt/         # Parametric Luau optimizer (TuRBO GP, Full-Cov CMA-ES, DE, Local Polish, 1D/2D Sweep, Sensitivity Tornado, Multi-Port RF Fitness)
+    └── gpuems-app/         # wgpu + egui desktop app (2D/3D viewport, S-params, Far-Field, Schematic, Optimize; #212121/#ffab40/0px)
 ```
 
 ### Why It's Fast
@@ -81,6 +85,8 @@ GPUEMS/
 
 ```lua
 ems.name("My Antenna")
+local L = ems.param("PATCH_L", 13.62, { min = 11.5, max = 16.0, step = 0.05, unit = "mm" })
+ems.constraint("min_len", L - 11.5)
 ems.grid({ x = ems.linspace(-40, 40, 80), y = ems.linspace(-40, 40, 80), z = ems.linspace(-40, 40, 80), unit = 1e-3 })
 ems.boundaries({ xmin = "cpml", xmax = "cpml", ymin = "cpml", ymax = "cpml", zmin = "cpml", zmax = "cpml", pml_cells = 8 })
 

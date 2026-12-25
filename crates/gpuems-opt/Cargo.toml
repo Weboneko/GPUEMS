@@ -1,5 +1,5 @@
 [package]
-name = "gpuems-evo"
+name = "gpuems-opt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

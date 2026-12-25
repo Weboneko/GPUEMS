@@ -2,13 +2,19 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Fast deterministic PRNG (`xoshiro256++`) that serializes cleanly into `evo_checkpoint.json`.
+/// Fast deterministic PRNG (`xoshiro256++`) that serializes cleanly into `opt_checkpoint.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetRng {
     s: [u64; 4],
 }
 
+pub type Rng = DetRng;
+
 impl DetRng {
+    pub fn new(seed: u64) -> Self {
+        Self::from_seed(seed)
+    }
+
     pub fn from_seed(seed: u64) -> Self {
         let mut x = seed.wrapping_add(0x9e3779b97f4a7c15);
         let mut s = [0u64; 4];
@@ -17,6 +23,14 @@ impl DetRng {
             *slot = x;
         }
         Self { s }
+    }
+
+    pub fn gen_usize(&mut self, bound: usize) -> usize {
+        self.gen_range_usize(0, bound)
+    }
+
+    pub fn next_normal(&mut self) -> f64 {
+        self.normal()
     }
 
     pub fn next_u64(&mut self) -> u64 {

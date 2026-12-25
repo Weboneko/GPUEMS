@@ -11,11 +11,11 @@ use gpuems_qucs::Schematic;
 
 use crate::console::{ConsolePanel, LogLevel};
 use crate::editor::LuauEditor;
+use crate::opt_ui::{OptimizeAction, OptimizeWorkspace};
 use crate::plots::{SParamPlotView, farfield_polar_ui};
 use crate::preview_worker::PreviewWorker;
 use crate::projects_ui::{ProjectHubAction, ProjectsHub};
 use crate::schematic_ui::{SchematicAction, SchematicWorkspace};
-use crate::synth_ui::{SynthAction, SynthWorkspace};
 use crate::theme::{ACCENT, BG, BG_DARK, BORDER, OK, TEXT, TEXT_MUTED, accent_button, apply_theme};
 use crate::viewport::{FieldSliceGpuState, FieldViewport};
 use crate::viewport3d::{Scene3DGpuState, Viewport3D};
@@ -27,7 +27,7 @@ enum AppMode {
     Projects,
     Schematic,
     Em3D,
-    Synthesis,
+    Optimize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +52,7 @@ pub struct GpuemsApp {
     preview_tab: PreviewTab,
 
     schematic_ws: SchematicWorkspace,
-    synth_ws: SynthWorkspace,
+    opt_ws: OptimizeWorkspace,
     editor: LuauEditor,
     viewport: FieldViewport,
     viewport3d: Viewport3D,
@@ -100,7 +100,7 @@ impl GpuemsApp {
 
         let worker = SolverWorker::spawn(cc.egui_ctx.clone());
         let preview_worker = PreviewWorker::spawn(Some(cc.egui_ctx.clone()));
-        let synth_ws = SynthWorkspace::new(cc.egui_ctx.clone());
+        let opt_ws = OptimizeWorkspace::new(cc.egui_ctx.clone());
         let project = ProjectFile::new("Untitled Project", "scene.luau");
 
         let mut app = Self {
@@ -115,7 +115,7 @@ impl GpuemsApp {
             running: false,
             preview_tab: PreviewTab::Slice2D,
             schematic_ws: SchematicWorkspace::default(),
-            synth_ws,
+            opt_ws,
             editor: LuauEditor::new(BLANK_LUAU_SCRIPT.to_owned(), "scene.luau"),
             viewport: FieldViewport::default(),
             viewport3d: Viewport3D::default(),
@@ -530,7 +530,7 @@ impl GpuemsApp {
                     self.schematic_ws.schematic.substrate.h_mm,
                 ))
             }
-            AppMode::Em3D | AppMode::Projects | AppMode::Synthesis => {
+            AppMode::Em3D | AppMode::Projects | AppMode::Optimize => {
                 let Some(scene) = self.active_scene.as_ref() else {
                     self.console.push(
                         LogLevel::Warn,
@@ -833,9 +833,9 @@ impl GpuemsApp {
                                 ui.close();
                             }
                         }
-                        AppMode::Synthesis => {
+                        AppMode::Optimize => {
                             if ui.button("Scan Active Luau ems.param()").clicked() {
-                                self.synth_ws.sync_from_luau(&self.editor.source, true);
+                                self.opt_ws.sync_from_luau(&self.editor.source, true);
                                 ui.close();
                             }
                         }
@@ -966,9 +966,9 @@ impl GpuemsApp {
                     if accent_button(ui, "3D EM", self.mode == AppMode::Em3D).clicked() {
                         self.mode = AppMode::Em3D;
                     }
-                    if accent_button(ui, "SYNTHESIS", self.mode == AppMode::Synthesis).clicked() {
-                        self.mode = AppMode::Synthesis;
-                        self.synth_ws.sync_from_luau(&self.editor.source, false);
+                    if accent_button(ui, "OPTIMIZE", self.mode == AppMode::Optimize).clicked() {
+                        self.mode = AppMode::Optimize;
+                        self.opt_ws.sync_from_luau(&self.editor.source, false);
                     }
 
                     // Right-aligned compact transport only (telemetry lives in bottom status bar!)
@@ -1011,26 +1011,26 @@ impl GpuemsApp {
                                     );
                                 }
                             }
-                            AppMode::Synthesis => {
-                                if self.synth_ws.running {
+                            AppMode::Optimize => {
+                                if self.opt_ws.running {
                                     if accent_button(ui, "STOP", false).clicked() {
-                                        self.synth_ws.stop_run();
+                                        self.opt_ws.stop_run();
                                     }
-                                    let lbl = if self.synth_ws.paused {
+                                    let lbl = if self.opt_ws.paused {
                                         "RESUME"
                                     } else {
                                         "PAUSE"
                                     };
-                                    if accent_button(ui, lbl, self.synth_ws.paused).clicked() {
-                                        self.synth_ws.toggle_pause();
+                                    if accent_button(ui, lbl, self.opt_ws.paused).clicked() {
+                                        self.opt_ws.toggle_pause();
                                     }
-                                } else if accent_button(ui, "START SYNTH", true).clicked() {
+                                } else if accent_button(ui, "START OPT", true).clicked() {
                                     let proj_dir = self
                                         .project_path
                                         .as_deref()
                                         .and_then(Path::parent)
                                         .map(Path::to_path_buf);
-                                    self.synth_ws.start_active_run(
+                                    self.opt_ws.start_active_run(
                                         self.backend,
                                         &self.editor.source,
                                         proj_dir,
@@ -1124,14 +1124,10 @@ impl GpuemsApp {
                                     .small(),
                                 );
                             }
-                            AppMode::Synthesis => {
+                            AppMode::Optimize => {
                                 ui.label(
-                                    RichText::new(self.synth_ws.status_summary())
-                                        .color(if self.synth_ws.running {
-                                            OK
-                                        } else {
-                                            TEXT_MUTED
-                                        })
+                                    RichText::new(self.opt_ws.status_summary())
+                                        .color(if self.opt_ws.running { OK } else { TEXT_MUTED })
                                         .small(),
                                 );
                             }
@@ -1146,7 +1142,7 @@ impl eframe::App for GpuemsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_worker_events();
         self.drain_preview_events();
-        self.synth_ws.drain_events();
+        self.opt_ws.drain_events();
         self.sync_live_telemetry();
 
         // Global shortcuts (most-specific Shift combos checked first)
@@ -1238,26 +1234,26 @@ impl eframe::App for GpuemsApp {
                 let act = self.schematic_ws.ui(ui);
                 self.handle_schematic_action(act);
             }
-            AppMode::Synthesis => {
+            AppMode::Optimize => {
                 let proj_dir = self
                     .project_path
                     .as_deref()
                     .and_then(Path::parent)
                     .map(Path::to_path_buf);
                 let act = self
-                    .synth_ws
+                    .opt_ws
                     .ui(ui, self.backend, &self.editor.source, proj_dir);
                 match act {
-                    SynthAction::None => {}
-                    SynthAction::ApplyTo3dEm { luau_source, name } => {
+                    OptimizeAction::None => {}
+                    OptimizeAction::ApplyTo3dEm { luau_source, name } => {
                         self.editor.set_source(luau_source, format!("{name}.luau"));
                         self.editor.dirty = true;
                         self.mode = AppMode::Em3D;
                         self.preview_tab = PreviewTab::View3D;
                         self.compile_and_load(false);
                     }
-                    SynthAction::ExportKicad(pcb) => self.export_kicad_pcb_data(&pcb),
-                    SynthAction::ExportGerber(pcb) => self.export_gerber_data(&pcb),
+                    OptimizeAction::ExportKicad(pcb) => self.export_kicad_pcb_data(&pcb),
+                    OptimizeAction::ExportGerber(pcb) => self.export_gerber_data(&pcb),
                 }
             }
             AppMode::Em3D => {
