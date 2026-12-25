@@ -13,6 +13,7 @@ const PIN_COL: Color32 = Color32::from_rgb(0x80, 0xcb, 0xc4);
 const SUB_BG: Color32 = Color32::from_rgb(0x1b, 0x2e, 0x20);
 
 /// Render a sharp `0px` palette preview tile (`~86 x 58 px`) with a vector icon above its label.
+/// Supports drag-to-place onto the schematic canvas as well as click-to-inspect / double-click drop.
 pub fn palette_tile(
     ui: &mut egui::Ui,
     label: &str,
@@ -20,17 +21,23 @@ pub fn palette_tile(
     draw_icon: impl FnOnce(&egui::Painter, Rect),
 ) -> egui::Response {
     let size = Vec2::new(86.0, 58.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    if resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
     let p = ui.painter().with_clip_rect(rect);
 
-    let fill = if active {
+    let is_lit = active || resp.dragged();
+    let fill = if is_lit {
         ACCENT_DARK
     } else if resp.hovered() {
         Color32::from_rgb(0x2c, 0x2c, 0x2c)
     } else {
         BG_ELEVATED
     };
-    let border = if active || resp.hovered() {
+    let border = if is_lit || resp.hovered() {
         ACCENT
     } else {
         BORDER
@@ -40,7 +47,7 @@ pub fn palette_tile(
     p.rect_stroke(
         rect,
         CornerRadius::ZERO,
-        Stroke::new(if active { 1.5 } else { 1.0 }, border),
+        Stroke::new(if is_lit { 1.5 } else { 1.0 }, border),
         egui::StrokeKind::Inside,
     );
 
@@ -50,7 +57,7 @@ pub fn palette_tile(
     );
     draw_icon(&p, icon_rect);
 
-    let text_col = if active { ACCENT } else { TEXT };
+    let text_col = if is_lit { ACCENT } else { TEXT };
     let display = if label.len() > 11 {
         &label[..11]
     } else {

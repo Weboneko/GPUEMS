@@ -18,12 +18,16 @@ use crate::theme::{
     ACCENT, ACCENT_DARK, BG, BG_DARK, BORDER, ERR, OK, TEXT, TEXT_MUTED, accent_button,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditorTool {
     Select,
     Wire,
-    PlaceBuiltin(&'static str),
-    PlaceCustom(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DraggedPart {
+    Builtin(&'static str),
+    Custom(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +67,9 @@ pub struct SchematicWorkspace {
     selected_id: Option<u32>,
     place_rot: i32,
     wire_start: Option<(i32, i32)>,
+    dragging_part: Option<DraggedPart>,
+    preview_part: Option<DraggedPart>,
+    last_canvas_rect: Option<Rect>,
 
     // Undo / Redo history (coalesces continuous pointer drags into single steps)
     undo_stack: Vec<SchematicSnapshot>,
@@ -105,6 +112,9 @@ impl Default for SchematicWorkspace {
             selected_id: None,
             place_rot: 0,
             wire_start: None,
+            dragging_part: None,
+            preview_part: None,
+            last_canvas_rect: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             pending_drag_undo: None,
@@ -174,7 +184,7 @@ impl SchematicWorkspace {
             Ok(id) => {
                 self.part_status_msg = Some(format!("Loaded custom part '{id}'"));
                 self.palette_cat = PaletteCategory::Custom;
-                self.tool = EditorTool::PlaceCustom(id);
+                self.preview_part = Some(DraggedPart::Custom(id));
                 self.dirty = true;
             }
             Err(e) => self.part_status_msg = Some(e),
@@ -199,7 +209,7 @@ impl SchematicWorkspace {
         }
         self.part_lib.insert(def);
         self.palette_cat = PaletteCategory::Custom;
-        self.tool = EditorTool::PlaceCustom(id);
+        self.preview_part = Some(DraggedPart::Custom(id));
         self.dirty = true;
     }
 
@@ -317,6 +327,7 @@ impl SchematicWorkspace {
         };
         self.selected_id = None;
         self.wire_start = None;
+        self.dragging_part = None;
         self.dirty = true;
     }
 
@@ -324,6 +335,7 @@ impl SchematicWorkspace {
         self.schematic = sch;
         self.selected_id = None;
         self.wire_start = None;
+        self.dragging_part = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.pending_drag_undo = None;
@@ -386,6 +398,7 @@ impl SchematicWorkspace {
         if key_esc {
             self.tool = EditorTool::Select;
             self.wire_start = None;
+            self.dragging_part = None;
         }
         if key_redo {
             self.redo();
@@ -393,7 +406,11 @@ impl SchematicWorkspace {
             self.undo();
         }
         if key_r && !wants_kb {
-            self.rotate_selected();
+            if self.dragging_part.is_some() {
+                self.place_rot = (self.place_rot + 90) % 360;
+            } else {
+                self.rotate_selected();
+            }
         }
         if key_del && !wants_kb {
             self.delete_selected();
@@ -453,6 +470,20 @@ impl SchematicWorkspace {
             .show(ui, |ui| {
                 self.center_canvas(ui);
             });
+
+        // Floating drag ghost when dragging a palette part before entering the canvas
+        if let Some(dragged) = self.dragging_part.clone() {
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            let ptr_pos = ui.input(|i| i.pointer.latest_pos());
+            let in_canvas = self.canvas_view == CanvasView::Schematic
+                && matches!((ptr_pos, self.last_canvas_rect), (Some(p), Some(r)) if r.contains(p));
+            if !primary_down {
+                self.dragging_part = None;
+            } else if !in_canvas && let Some(pos) = ptr_pos {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                self.paint_floating_drag_ghost(ui.ctx(), &dragged, pos);
+            }
+        }
 
         if !ui.input(|i| i.pointer.any_down()) {
             self.commit_pending_drag_undo();
@@ -554,6 +585,7 @@ impl SchematicWorkspace {
                 ui.add_space(4.0);
 
                 let place_rot = self.place_rot;
+                let mut drop_at_center: Option<DraggedPart> = None;
                 match self.palette_cat {
                     PaletteCategory::Antenna => {
                         const ITEMS: &[(&str, &str)] = &[
@@ -566,16 +598,26 @@ impl SchematicWorkspace {
                             .spacing([4.0, 4.0])
                             .show(ui, |ui| {
                                 for (idx, &(code, desc)) in ITEMS.iter().enumerate() {
-                                    let active = self.tool == EditorTool::PlaceBuiltin(code);
+                                    let active = self.dragging_part
+                                        == Some(DraggedPart::Builtin(code))
+                                        || self.preview_part == Some(DraggedPart::Builtin(code));
                                     let r = palette_tile(ui, code, active, |p, rect| {
                                         draw_builtin_symbol(p, rect, code, place_rot);
                                     });
                                     if r.hovered() {
                                         hovered_builtin = Some((code, desc));
                                     }
-                                    if r.clicked() {
-                                        self.tool = EditorTool::PlaceBuiltin(code);
+                                    if r.drag_started_by(egui::PointerButton::Primary) {
+                                        self.dragging_part = Some(DraggedPart::Builtin(code));
+                                        self.preview_part = Some(DraggedPart::Builtin(code));
+                                        self.tool = EditorTool::Select;
                                         self.wire_start = None;
+                                        self.canvas_view = CanvasView::Schematic;
+                                    } else if r.double_clicked() {
+                                        self.preview_part = Some(DraggedPart::Builtin(code));
+                                        drop_at_center = Some(DraggedPart::Builtin(code));
+                                    } else if r.clicked() {
+                                        self.preview_part = Some(DraggedPart::Builtin(code));
                                     }
                                     if (idx + 1) % 3 == 0 {
                                         ui.end_row();
@@ -601,16 +643,26 @@ impl SchematicWorkspace {
                             .spacing([4.0, 4.0])
                             .show(ui, |ui| {
                                 for (idx, &(code, desc)) in ITEMS.iter().enumerate() {
-                                    let active = self.tool == EditorTool::PlaceBuiltin(code);
+                                    let active = self.dragging_part
+                                        == Some(DraggedPart::Builtin(code))
+                                        || self.preview_part == Some(DraggedPart::Builtin(code));
                                     let r = palette_tile(ui, code, active, |p, rect| {
                                         draw_builtin_symbol(p, rect, code, place_rot);
                                     });
                                     if r.hovered() {
                                         hovered_builtin = Some((code, desc));
                                     }
-                                    if r.clicked() {
-                                        self.tool = EditorTool::PlaceBuiltin(code);
+                                    if r.drag_started_by(egui::PointerButton::Primary) {
+                                        self.dragging_part = Some(DraggedPart::Builtin(code));
+                                        self.preview_part = Some(DraggedPart::Builtin(code));
+                                        self.tool = EditorTool::Select;
                                         self.wire_start = None;
+                                        self.canvas_view = CanvasView::Schematic;
+                                    } else if r.double_clicked() {
+                                        self.preview_part = Some(DraggedPart::Builtin(code));
+                                        drop_at_center = Some(DraggedPart::Builtin(code));
+                                    } else if r.clicked() {
+                                        self.preview_part = Some(DraggedPart::Builtin(code));
                                     }
                                     if (idx + 1) % 3 == 0 {
                                         ui.end_row();
@@ -631,16 +683,26 @@ impl SchematicWorkspace {
                             .spacing([4.0, 4.0])
                             .show(ui, |ui| {
                                 for (idx, &(code, desc)) in ITEMS.iter().enumerate() {
-                                    let active = self.tool == EditorTool::PlaceBuiltin(code);
+                                    let active = self.dragging_part
+                                        == Some(DraggedPart::Builtin(code))
+                                        || self.preview_part == Some(DraggedPart::Builtin(code));
                                     let r = palette_tile(ui, code, active, |p, rect| {
                                         draw_builtin_symbol(p, rect, code, place_rot);
                                     });
                                     if r.hovered() {
                                         hovered_builtin = Some((code, desc));
                                     }
-                                    if r.clicked() {
-                                        self.tool = EditorTool::PlaceBuiltin(code);
+                                    if r.drag_started_by(egui::PointerButton::Primary) {
+                                        self.dragging_part = Some(DraggedPart::Builtin(code));
+                                        self.preview_part = Some(DraggedPart::Builtin(code));
+                                        self.tool = EditorTool::Select;
                                         self.wire_start = None;
+                                        self.canvas_view = CanvasView::Schematic;
+                                    } else if r.double_clicked() {
+                                        self.preview_part = Some(DraggedPart::Builtin(code));
+                                        drop_at_center = Some(DraggedPart::Builtin(code));
+                                    } else if r.clicked() {
+                                        self.preview_part = Some(DraggedPart::Builtin(code));
                                     }
                                     if (idx + 1) % 3 == 0 {
                                         ui.end_row();
@@ -689,8 +751,10 @@ impl SchematicWorkspace {
                                         let Some(def) = self.part_lib.get(pid) else {
                                             continue;
                                         };
-                                        let active =
-                                            self.tool == EditorTool::PlaceCustom(pid.clone());
+                                        let active = self.dragging_part
+                                            == Some(DraggedPart::Custom(pid.clone()))
+                                            || self.preview_part
+                                                == Some(DraggedPart::Custom(pid.clone()));
                                         let defaults = def.default_param_values();
                                         let r = palette_tile(ui, &def.name, active, |p, rect| {
                                             draw_custom_part_preview(
@@ -700,9 +764,22 @@ impl SchematicWorkspace {
                                         if r.hovered() {
                                             hovered_custom = Some(pid.clone());
                                         }
-                                        if r.clicked() {
-                                            self.tool = EditorTool::PlaceCustom(pid.clone());
+                                        if r.drag_started_by(egui::PointerButton::Primary) {
+                                            self.dragging_part =
+                                                Some(DraggedPart::Custom(pid.clone()));
+                                            self.preview_part =
+                                                Some(DraggedPart::Custom(pid.clone()));
+                                            self.tool = EditorTool::Select;
                                             self.wire_start = None;
+                                            self.canvas_view = CanvasView::Schematic;
+                                        } else if r.double_clicked() {
+                                            self.preview_part =
+                                                Some(DraggedPart::Custom(pid.clone()));
+                                            drop_at_center =
+                                                Some(DraggedPart::Custom(pid.clone()));
+                                        } else if r.clicked() {
+                                            self.preview_part =
+                                                Some(DraggedPart::Custom(pid.clone()));
                                         }
                                         if (idx + 1) % 3 == 0 {
                                             ui.end_row();
@@ -712,14 +789,23 @@ impl SchematicWorkspace {
                         }
                     }
                 }
+                if let Some(part) = drop_at_center {
+                    let gx = (-self.pan.x / self.grid_px).round() as i32;
+                    let gy = (-self.pan.y / self.grid_px).round() as i32;
+                    self.place_dragged_part(&part, gx, gy);
+                    self.canvas_view = CanvasView::Schematic;
+                }
 
-                // Enlarged Visual Part Preview Card (tracks hover or active placement tool)
-                let preview_builtin = hovered_builtin.or(match &self.tool {
-                    EditorTool::PlaceBuiltin(code) => Some((*code, "Click canvas to place.")),
+                // Enlarged Visual Part Preview Card (tracks hover, active drag, or clicked part)
+                let active_part = self.dragging_part.as_ref().or(self.preview_part.as_ref());
+                let preview_builtin = hovered_builtin.or(match active_part {
+                    Some(DraggedPart::Builtin(code)) => {
+                        Some((*code, "Drag onto canvas to place (double-click to drop)."))
+                    }
                     _ => None,
                 });
-                let preview_custom = hovered_custom.or(match &self.tool {
-                    EditorTool::PlaceCustom(id) => Some(id.clone()),
+                let preview_custom = hovered_custom.or(match active_part {
+                    Some(DraggedPart::Custom(id)) => Some(id.clone()),
                     _ => None,
                 });
 
@@ -1142,6 +1228,7 @@ impl SchematicWorkspace {
     fn paint_schematic_canvas(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_size().max(Vec2::splat(100.0));
         let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+        self.last_canvas_rect = Some(rect);
         let p = ui.painter().with_clip_rect(rect);
 
         // Pan & zoom
@@ -1196,12 +1283,13 @@ impl SchematicWorkspace {
             gy += stride;
         }
 
-        // Interaction: click to select / wire / place
-        if resp.clicked_by(egui::PointerButton::Primary)
+        // Interaction: click to select or route wire (parts are placed via drag-and-drop from palette)
+        if self.dragging_part.is_none()
+            && resp.clicked_by(egui::PointerButton::Primary)
             && let Some(pos) = resp.interact_pointer_pos()
         {
             let (gx, gy) = s2g(pos);
-            match self.tool.clone() {
+            match self.tool {
                 EditorTool::Select => {
                     let hit = self
                         .schematic
@@ -1242,28 +1330,12 @@ impl SchematicWorkspace {
                         self.wire_start = Some((gx, gy));
                     }
                 }
-                EditorTool::PlaceBuiltin(kind_name) => {
-                    self.push_undo();
-                    let inst = self.make_builtin_component(kind_name, gx, gy);
-                    let id = inst.id;
-                    self.schematic.components.push(inst);
-                    self.selected_id = Some(id);
-                    self.dirty = true;
-                }
-                EditorTool::PlaceCustom(part_id) => {
-                    if let Some(inst) = self.make_custom_component(&part_id, gx, gy) {
-                        self.push_undo();
-                        let id = inst.id;
-                        self.schematic.components.push(inst);
-                        self.selected_id = Some(id);
-                        self.dirty = true;
-                    }
-                }
             }
         }
 
         // Drag selected component in Select mode
-        if self.tool == EditorTool::Select
+        if self.dragging_part.is_none()
+            && self.tool == EditorTool::Select
             && resp.dragged_by(egui::PointerButton::Primary)
             && let (Some(sel_id), Some(pos)) = (self.selected_id, resp.interact_pointer_pos())
         {
@@ -1381,12 +1453,172 @@ impl SchematicWorkspace {
             );
         }
 
+        // Drag-to-place live grid-snapped ghost preview and drop commit
+        if let Some(dragged) = self.dragging_part.clone()
+            && let Some(pos) = ui.input(|i| i.pointer.latest_pos())
+            && rect.contains(pos)
+        {
+            let (gx, gy) = s2g(pos);
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            if !primary_down {
+                self.place_dragged_part(&dragged, gx, gy);
+                self.dragging_part = None;
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                let center = g2s(gx, gy);
+                let ghost = self.build_part_preview_inst(&dragged, gx, gy);
+                let ghost_fill = Color32::from_rgba_unmultiplied(0xff, 0xab, 0x40, 42);
+                let ghost_line = Color32::from_rgba_unmultiplied(0xff, 0xab, 0x40, 120);
+
+                // Subtle snap crosshair
+                p.line_segment(
+                    [
+                        Pos2::new(rect.left(), center.y),
+                        Pos2::new(rect.right(), center.y),
+                    ],
+                    Stroke::new(0.75, ghost_line),
+                );
+                p.line_segment(
+                    [
+                        Pos2::new(center.x, rect.top()),
+                        Pos2::new(center.x, rect.bottom()),
+                    ],
+                    Stroke::new(0.75, ghost_line),
+                );
+
+                if let Some(comp) = ghost {
+                    let pins = comp.pin_positions_with_lib(&self.part_lib);
+                    for &(px, py) in &pins {
+                        let p_scr = g2s(px, py);
+                        p.line_segment([center, p_scr], Stroke::new(1.5, ACCENT));
+                        p.circle_filled(p_scr, 3.2, ACCENT);
+                    }
+                    let half = Vec2::new(grid_px * 1.45, grid_px * 1.05);
+                    let box_rect = Rect::from_center_size(center, half * 2.0);
+                    p.rect_filled(box_rect, CornerRadius::ZERO, ghost_fill);
+                    p.rect_stroke(
+                        box_rect,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.5, ACCENT),
+                        egui::StrokeKind::Inside,
+                    );
+                    match &comp.kind {
+                        ComponentKind::CustomPart { part_id, params } => {
+                            if let Some(def) = self.part_lib.get(part_id) {
+                                draw_custom_part_preview(
+                                    &p,
+                                    box_rect.shrink(3.0),
+                                    def,
+                                    params,
+                                    &self.schematic.substrate,
+                                    comp.rot_deg,
+                                );
+                            }
+                        }
+                        _ => {
+                            draw_builtin_symbol(
+                                &p,
+                                box_rect.shrink(3.0),
+                                comp.kind.short_type(),
+                                comp.rot_deg,
+                            );
+                        }
+                    }
+                    p.text(
+                        Pos2::new(center.x, box_rect.top() - 4.0),
+                        egui::Align2::CENTER_BOTTOM,
+                        format!(
+                            "{} ({gx},{gy}) {}° [R: ROTATE]",
+                            comp.kind.short_type(),
+                            comp.rot_deg
+                        ),
+                        egui::FontId::monospace(10.0),
+                        ACCENT,
+                    );
+                }
+            }
+        }
+
         p.text(
             rect.left_bottom() + Vec2::new(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
-            "LMB: SELECT/PLACE/WIRE | R: ROTATE | DEL: DELETE | CTRL+Z: UNDO | CTRL+SHIFT+Z: REDO | RMB: PAN",
+            "DRAG PART FROM PALETTE TO PLACE | LMB: SELECT/WIRE | R: ROTATE | DEL: DELETE | CTRL+Z/SHIFT+Z: UNDO/REDO | RMB: PAN",
             egui::FontId::monospace(10.0),
             TEXT_MUTED,
+        );
+    }
+
+    fn build_part_preview_inst(
+        &self,
+        part: &DraggedPart,
+        gx: i32,
+        gy: i32,
+    ) -> Option<ComponentInst> {
+        match part {
+            DraggedPart::Builtin(code) => Some(self.make_builtin_component(code, gx, gy)),
+            DraggedPart::Custom(pid) => self.make_custom_component(pid, gx, gy),
+        }
+    }
+
+    fn place_dragged_part(&mut self, part: &DraggedPart, gx: i32, gy: i32) {
+        if let Some(inst) = self.build_part_preview_inst(part, gx, gy) {
+            self.push_undo();
+            let id = inst.id;
+            self.schematic.components.push(inst);
+            self.selected_id = Some(id);
+            self.dirty = true;
+        }
+    }
+
+    fn paint_floating_drag_ghost(&self, ctx: &egui::Context, part: &DraggedPart, pos: Pos2) {
+        let p = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::unique("part_drag_ghost"),
+        ));
+        let card = Rect::from_center_size(pos + Vec2::new(48.0, -28.0), Vec2::new(96.0, 62.0));
+        p.rect_filled(
+            card,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(0x21, 0x21, 0x21, 235),
+        );
+        p.rect_stroke(
+            card,
+            CornerRadius::ZERO,
+            Stroke::new(1.5, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect = Rect::from_min_max(
+            card.min + Vec2::new(6.0, 5.0),
+            Pos2::new(card.right() - 6.0, card.bottom() - 18.0),
+        );
+        let label = match part {
+            DraggedPart::Builtin(code) => {
+                draw_builtin_symbol(&p, icon_rect, code, self.place_rot);
+                (*code).to_owned()
+            }
+            DraggedPart::Custom(pid) => {
+                if let Some(def) = self.part_lib.get(pid) {
+                    let defaults = def.default_param_values();
+                    draw_custom_part_preview(
+                        &p,
+                        icon_rect,
+                        def,
+                        &defaults,
+                        &self.schematic.substrate,
+                        self.place_rot,
+                    );
+                    def.name.clone()
+                } else {
+                    pid.clone()
+                }
+            }
+        };
+        p.text(
+            Pos2::new(card.center().x, card.bottom() - 9.0),
+            egui::Align2::CENTER_CENTER,
+            format!("{label} {}°", self.place_rot),
+            egui::FontId::monospace(9.5),
+            ACCENT,
         );
     }
 
@@ -1661,5 +1893,14 @@ mod tests {
         assert_eq!(ws.schematic.components[0].x, orig_x + 5);
         assert!(ws.undo());
         assert_eq!(ws.schematic.components[0].x, orig_x);
+
+        // Drag-to-place helper places builtin and custom parts with rotation and undo support
+        ws.place_rot = 90;
+        ws.place_dragged_part(&DraggedPart::Builtin("MLIN"), 4, -2);
+        let placed = ws.schematic.components.last().unwrap();
+        assert_eq!((placed.x, placed.y, placed.rot_deg), (4, -2, 90));
+        assert_eq!(ws.selected_id, Some(placed.id));
+        assert!(ws.undo());
+        assert_eq!(ws.schematic.components.len(), 1);
     }
 }
