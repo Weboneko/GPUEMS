@@ -1,0 +1,580 @@
+//! Sandboxed Luau scripting runtime (`mlua` + `luau`) for fast FDTD scene authoring.
+
+pub mod error;
+pub mod presets;
+
+use std::sync::{Arc, Mutex};
+
+use gpuems_core::{
+    Axis, Boundaries, BoundaryType, ExcitationSpec, FieldComponent, Grid3D, LumpedPortSpec,
+    MaterialSpec, PrimitiveKind, PrimitiveSpec, ProbeSpec, SceneSpec, SimSettings, SourceSpec,
+};
+use mlua::{Lua, Result as LuaResult, Table, Value};
+
+pub use error::ScriptError;
+pub use presets::{PRESETS, ScenePreset};
+
+/// Output of evaluating a Luau scene script.
+#[derive(Debug, Clone)]
+pub struct EvalOutput {
+    pub scene: SceneSpec,
+    pub logs: Vec<String>,
+}
+
+struct BuilderState {
+    name: String,
+    unit: f64,
+    grid: Option<Grid3D>,
+    materials: Vec<MaterialSpec>,
+    primitives: Vec<PrimitiveSpec>,
+    boundaries: Boundaries,
+    excitation: ExcitationSpec,
+    sources: Vec<SourceSpec>,
+    ports: Vec<LumpedPortSpec>,
+    probes: Vec<ProbeSpec>,
+    sim: SimSettings,
+    logs: Vec<String>,
+}
+
+impl Default for BuilderState {
+    fn default() -> Self {
+        Self {
+            name: "Untitled Scene".into(),
+            unit: 1.0,
+            grid: None,
+            materials: Vec::new(),
+            primitives: Vec::new(),
+            boundaries: Boundaries::all_cpml(8),
+            excitation: ExcitationSpec::Gaussian {
+                f0: 2.4e9,
+                fc: 1.2e9,
+            },
+            sources: Vec::new(),
+            ports: Vec::new(),
+            probes: Vec::new(),
+            sim: SimSettings::default(),
+            logs: Vec::new(),
+        }
+    }
+}
+
+/// Evaluate a Luau script in a sandboxed VM and return the declarative `SceneSpec`.
+pub fn eval_scene(source: &str) -> Result<EvalOutput, ScriptError> {
+    eval_scene_named(source, "scene.luau")
+}
+
+/// Evaluate a Luau script with a custom chunk name for line-numbered diagnostics.
+pub fn eval_scene_named(source: &str, chunk_name: &str) -> Result<EvalOutput, ScriptError> {
+    let lua = Lua::new();
+    let state = Arc::new(Mutex::new(BuilderState::default()));
+
+    register_print(&lua, Arc::clone(&state)).map_err(ScriptError::from_mlua)?;
+    register_ems_api(&lua, Arc::clone(&state)).map_err(ScriptError::from_mlua)?;
+
+    // Enable Luau built-in sandbox mode (read-only globals/metatables, no unsafe OS access).
+    lua.sandbox(true).map_err(ScriptError::from_mlua)?;
+
+    lua.load(source)
+        .set_name(chunk_name)
+        .exec()
+        .map_err(ScriptError::from_mlua)?;
+
+    let mut st = state.lock().expect("builder mutex poisoned");
+    let grid = st.grid.take().ok_or_else(|| {
+        ScriptError::Scene(gpuems_core::CoreError::InvalidScene(
+            "script did not define a grid (call ems.grid(...) or ems.uniform_grid(...))".into(),
+        ))
+    })?;
+
+    let scene = SceneSpec {
+        name: st.name.clone(),
+        grid,
+        materials: std::mem::take(&mut st.materials),
+        primitives: std::mem::take(&mut st.primitives),
+        boundaries: st.boundaries,
+        excitation: st.excitation,
+        sources: std::mem::take(&mut st.sources),
+        ports: std::mem::take(&mut st.ports),
+        probes: std::mem::take(&mut st.probes),
+        sim: st.sim.clone(),
+    };
+    scene.validate()?;
+
+    Ok(EvalOutput {
+        scene,
+        logs: std::mem::take(&mut st.logs),
+    })
+}
+
+fn register_print(lua: &Lua, state: Arc<Mutex<BuilderState>>) -> LuaResult<()> {
+    let print_fn = lua.create_function(move |_, args: mlua::Variadic<Value>| {
+        let mut parts = Vec::with_capacity(args.len());
+        for v in args {
+            parts.push(format_lua_value(&v));
+        }
+        state.lock().unwrap().logs.push(parts.join("\t"));
+        Ok(())
+    })?;
+    lua.globals().set("print", print_fn)?;
+    Ok(())
+}
+
+fn register_ems_api(lua: &Lua, state: Arc<Mutex<BuilderState>>) -> LuaResult<()> {
+    let ems = lua.create_table()?;
+
+    // ems.name("...")
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "name",
+            lua.create_function(move |_, name: String| {
+                st.lock().unwrap().name = name;
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.linspace(start, stop, count) -> { ... }
+    ems.set(
+        "linspace",
+        lua.create_function(|lua, (start, stop, count): (f64, f64, usize)| {
+            if count < 2 {
+                return Err(mlua::Error::runtime("ems.linspace requires count >= 2"));
+            }
+            let tbl = lua.create_table_with_capacity(count, 0)?;
+            let step = (stop - start) / (count - 1) as f64;
+            for i in 0..count {
+                tbl.raw_set(i + 1, start + step * i as f64)?;
+            }
+            Ok(tbl)
+        })?,
+    )?;
+
+    // ems.grid({ x = {...}, y = {...}, z = {...}, unit = 1e-3 })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "grid",
+            lua.create_function(move |_, cfg: Table| {
+                let unit: f64 = cfg.get::<Option<f64>>("unit")?.unwrap_or(1.0);
+                if unit <= 0.0 || !unit.is_finite() {
+                    return Err(mlua::Error::runtime("ems.grid: unit must be > 0"));
+                }
+                let x = read_f64_vec(&cfg.get::<Table>("x")?, unit)?;
+                let y = read_f64_vec(&cfg.get::<Table>("y")?, unit)?;
+                let z = read_f64_vec(&cfg.get::<Table>("z")?, unit)?;
+                let grid = Grid3D::from_lines(x, y, z).map_err(mlua::Error::external)?;
+                let mut guard = st.lock().unwrap();
+                guard.unit = unit;
+                guard.grid = Some(grid);
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.uniform_grid({ nx = 64, ny = 64, nz = 64, dx = 1, dy = 1, dz = 1, unit = 1e-3 })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "uniform_grid",
+            lua.create_function(move |_, cfg: Table| {
+                let unit: f64 = cfg.get::<Option<f64>>("unit")?.unwrap_or(1.0);
+                let nx: usize = cfg.get("nx")?;
+                let ny: usize = cfg.get("ny")?;
+                let nz: usize = cfg.get("nz")?;
+                let dx: f64 = cfg.get::<f64>("dx")? * unit;
+                let dy: f64 = cfg.get::<Option<f64>>("dy")?.map_or(dx, |v| v * unit);
+                let dz: f64 = cfg.get::<Option<f64>>("dz")?.map_or(dx, |v| v * unit);
+                let grid =
+                    Grid3D::uniform(nx, ny, nz, dx, dy, dz).map_err(mlua::Error::external)?;
+                let mut guard = st.lock().unwrap();
+                guard.unit = unit;
+                guard.grid = Some(grid);
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.material(name, { eps_r = ..., mu_r = ..., sigma = ..., sigma_m = ..., pec = ..., color = ... })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "material",
+            lua.create_function(move |_, (name, cfg): (String, Table)| {
+                let eps_r = cfg.get::<Option<f64>>("eps_r")?.unwrap_or(1.0);
+                let mu_r = cfg.get::<Option<f64>>("mu_r")?.unwrap_or(1.0);
+                let sigma_e = cfg
+                    .get::<Option<f64>>("sigma")?
+                    .or(cfg.get::<Option<f64>>("sigma_e")?)
+                    .unwrap_or(0.0);
+                let sigma_m = cfg.get::<Option<f64>>("sigma_m")?.unwrap_or(0.0);
+                let pec = cfg.get::<Option<bool>>("pec")?.unwrap_or(false);
+                let color = match cfg.get::<Option<Table>>("color")? {
+                    Some(t) => Some([
+                        t.get::<f32>(1)?,
+                        t.get::<f32>(2)?,
+                        t.get::<f32>(3)?,
+                        t.get::<Option<f32>>(4)?.unwrap_or(0.85),
+                    ]),
+                    None => None,
+                };
+                st.lock().unwrap().materials.push(MaterialSpec {
+                    name,
+                    eps_r,
+                    mu_r,
+                    sigma_e,
+                    sigma_m,
+                    pec,
+                    color,
+                });
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.box(mat, { start = {x,y,z}, stop = {x,y,z}, priority = 0 })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "box",
+            lua.create_function(move |_, (material, cfg): (String, Table)| {
+                let mut guard = st.lock().unwrap();
+                let u = guard.unit;
+                let start = read_vec3(&cfg.get::<Table>("start")?, u)?;
+                let stop = read_vec3(&cfg.get::<Table>("stop")?, u)?;
+                let priority = cfg.get::<Option<i32>>("priority")?.unwrap_or(0);
+                guard.primitives.push(PrimitiveSpec {
+                    material,
+                    priority,
+                    kind: PrimitiveKind::Box3D { start, stop },
+                });
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.cylinder(mat, { start = {x,y,z}, stop = {x,y,z}, radius = r, priority = 0 })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "cylinder",
+            lua.create_function(move |_, (material, cfg): (String, Table)| {
+                let mut guard = st.lock().unwrap();
+                let u = guard.unit;
+                let start = read_vec3(&cfg.get::<Table>("start")?, u)?;
+                let stop = read_vec3(&cfg.get::<Table>("stop")?, u)?;
+                let radius = cfg.get::<f64>("radius")? * u;
+                let priority = cfg.get::<Option<i32>>("priority")?.unwrap_or(0);
+                guard.primitives.push(PrimitiveSpec {
+                    material,
+                    priority,
+                    kind: PrimitiveKind::Cylinder {
+                        start,
+                        stop,
+                        radius,
+                    },
+                });
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.sphere(mat, { center = {x,y,z}, radius = r, priority = 0 })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "sphere",
+            lua.create_function(move |_, (material, cfg): (String, Table)| {
+                let mut guard = st.lock().unwrap();
+                let u = guard.unit;
+                let center = read_vec3(&cfg.get::<Table>("center")?, u)?;
+                let radius = cfg.get::<f64>("radius")? * u;
+                let priority = cfg.get::<Option<i32>>("priority")?.unwrap_or(0);
+                guard.primitives.push(PrimitiveSpec {
+                    material,
+                    priority,
+                    kind: PrimitiveKind::Sphere { center, radius },
+                });
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.boundaries({ xmin = "cpml", ..., pml_cells = 8 })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "boundaries",
+            lua.create_function(move |_, cfg: Table| {
+                let pml_cells = cfg.get::<Option<usize>>("pml_cells")?.unwrap_or(8);
+                let mut guard = st.lock().unwrap();
+                let parse_side = |key: &str, default: BoundaryType| -> LuaResult<BoundaryType> {
+                    match cfg.get::<Option<String>>(key)? {
+                        Some(s) => parse_boundary(&s, pml_cells),
+                        None => Ok(default),
+                    }
+                };
+                let b = guard.boundaries;
+                guard.boundaries = Boundaries {
+                    xmin: parse_side("xmin", b.xmin)?,
+                    xmax: parse_side("xmax", b.xmax)?,
+                    ymin: parse_side("ymin", b.ymin)?,
+                    ymax: parse_side("ymax", b.ymax)?,
+                    zmin: parse_side("zmin", b.zmin)?,
+                    zmax: parse_side("zmax", b.zmax)?,
+                };
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.excite_gaussian({ f0 = ..., fc = ... })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "excite_gaussian",
+            lua.create_function(move |_, cfg: Table| {
+                let f0 = cfg.get::<Option<f64>>("f0")?.unwrap_or(0.0);
+                let fc = cfg.get::<f64>("fc")?;
+                st.lock().unwrap().excitation = ExcitationSpec::Gaussian { f0, fc };
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.excite_sinusoid({ f0 = ... })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "excite_sinusoid",
+            lua.create_function(move |_, cfg: Table| {
+                let f0 = cfg.get::<f64>("f0")?;
+                st.lock().unwrap().excitation = ExcitationSpec::Sinusoid { f0 };
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.excite_dirac()
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "excite_dirac",
+            lua.create_function(move |_, ()| {
+                st.lock().unwrap().excitation = ExcitationSpec::Dirac;
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.source({ field = "ez", start = {x,y,z}, stop = {x,y,z}, amplitude = 1.0, hard = false })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "source",
+            lua.create_function(move |_, cfg: Table| {
+                let mut guard = st.lock().unwrap();
+                let u = guard.unit;
+                let field_s: String = cfg.get("field")?;
+                let field = parse_field(&field_s)?;
+                let start = read_vec3(&cfg.get::<Table>("start")?, u)?;
+                let stop = match cfg.get::<Option<Table>>("stop")? {
+                    Some(t) => read_vec3(&t, u)?,
+                    None => start,
+                };
+                let amplitude = cfg.get::<Option<f32>>("amplitude")?.unwrap_or(1.0);
+                let hard = cfg.get::<Option<bool>>("hard")?.unwrap_or(false);
+                guard.sources.push(SourceSpec {
+                    field,
+                    start,
+                    stop,
+                    amplitude,
+                    hard,
+                });
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.lumped_port({ id = 1, r = 50, axis = "z", start = ..., stop = ..., excite = true, amplitude = 1 })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "lumped_port",
+            lua.create_function(move |_, cfg: Table| {
+                let mut guard = st.lock().unwrap();
+                let u = guard.unit;
+                let id = cfg.get::<Option<u32>>("id")?.unwrap_or(1);
+                let resistance = cfg.get::<Option<f64>>("r")?.unwrap_or(50.0);
+                let axis_s: String = cfg.get("axis")?;
+                let axis = parse_axis(&axis_s)?;
+                let start = read_vec3(&cfg.get::<Table>("start")?, u)?;
+                let stop = read_vec3(&cfg.get::<Table>("stop")?, u)?;
+                let excite = cfg.get::<Option<bool>>("excite")?.unwrap_or(true);
+                let amplitude = cfg.get::<Option<f32>>("amplitude")?.unwrap_or(1.0);
+                guard.ports.push(LumpedPortSpec {
+                    id,
+                    resistance,
+                    axis,
+                    start,
+                    stop,
+                    excite,
+                    amplitude,
+                });
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.probe({ name = "p1", pos = {x,y,z}, field = "ez" })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "probe",
+            lua.create_function(move |_, cfg: Table| {
+                let mut guard = st.lock().unwrap();
+                let u = guard.unit;
+                let name: String = cfg.get("name")?;
+                let pos = read_vec3(&cfg.get::<Table>("pos")?, u)?;
+                let field_s: String = cfg.get("field")?;
+                let field = parse_field(&field_s)?;
+                guard.probes.push(ProbeSpec { name, pos, field });
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.sim({ max_steps = 2000, end_energy_db = -50, cfl_safety = 0.98 })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "sim",
+            lua.create_function(move |_, cfg: Table| {
+                let mut guard = st.lock().unwrap();
+                if let Some(v) = cfg.get::<Option<usize>>("max_steps")? {
+                    guard.sim.max_steps = v;
+                }
+                if let Some(v) = cfg.get::<Option<f32>>("end_energy_db")? {
+                    guard.sim.end_energy_db = v;
+                }
+                if let Some(v) = cfg.get::<Option<f64>>("cfl_safety")? {
+                    guard.sim.cfl_safety = v;
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+
+    lua.globals().set("ems", ems)?;
+    Ok(())
+}
+
+fn read_f64_vec(tbl: &Table, scale: f64) -> LuaResult<Vec<f64>> {
+    let len = tbl.raw_len();
+    let mut out = Vec::with_capacity(len);
+    for i in 1..=len {
+        let v: f64 = tbl.raw_get(i)?;
+        out.push(v * scale);
+    }
+    Ok(out)
+}
+
+fn read_vec3(tbl: &Table, scale: f64) -> LuaResult<[f64; 3]> {
+    Ok([
+        tbl.get::<f64>(1)? * scale,
+        tbl.get::<f64>(2)? * scale,
+        tbl.get::<f64>(3)? * scale,
+    ])
+}
+
+fn parse_boundary(s: &str, pml_cells: usize) -> LuaResult<BoundaryType> {
+    match s.to_ascii_lowercase().as_str() {
+        "pec" => Ok(BoundaryType::Pec),
+        "pmc" => Ok(BoundaryType::Pmc),
+        "cpml" | "pml" | "pml_8" => Ok(BoundaryType::Cpml { cells: pml_cells }),
+        other => Err(mlua::Error::runtime(format!(
+            "unknown boundary condition '{other}' (expected 'pec', 'pmc', or 'cpml')"
+        ))),
+    }
+}
+
+fn parse_axis(s: &str) -> LuaResult<Axis> {
+    match s.to_ascii_lowercase().as_str() {
+        "x" => Ok(Axis::X),
+        "y" => Ok(Axis::Y),
+        "z" => Ok(Axis::Z),
+        other => Err(mlua::Error::runtime(format!(
+            "unknown axis '{other}' (expected 'x', 'y', or 'z')"
+        ))),
+    }
+}
+
+fn parse_field(s: &str) -> LuaResult<FieldComponent> {
+    match s.to_ascii_lowercase().as_str() {
+        "ex" => Ok(FieldComponent::Ex),
+        "ey" => Ok(FieldComponent::Ey),
+        "ez" => Ok(FieldComponent::Ez),
+        "hx" => Ok(FieldComponent::Hx),
+        "hy" => Ok(FieldComponent::Hy),
+        "hz" => Ok(FieldComponent::Hz),
+        other => Err(mlua::Error::runtime(format!(
+            "unknown field component '{other}' (expected ex/ey/ez/hx/hy/hz)"
+        ))),
+    }
+}
+
+fn format_lua_value(v: &Value) -> String {
+    match v {
+        Value::Nil => "nil".into(),
+        Value::Boolean(b) => b.to_string(),
+        Value::Integer(i) => i.to_string(),
+        Value::Number(n) => format!("{n}"),
+        Value::String(s) => s.to_string_lossy(),
+        other => format!("{other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpuems_core::CompiledScene;
+
+    #[test]
+    fn all_builtin_presets_compile() {
+        for preset in PRESETS {
+            let out = eval_scene_named(preset.source, preset.id)
+                .unwrap_or_else(|e| panic!("preset '{}' failed: {e}", preset.id));
+            assert!(
+                !out.logs.is_empty(),
+                "preset '{}' should log a status message",
+                preset.id
+            );
+            let compiled = CompiledScene::compile(&out.scene)
+                .unwrap_or_else(|e| panic!("preset '{}' compile failed: {e}", preset.id));
+            assert!(compiled.dt > 0.0);
+            assert!(
+                !compiled.sources.is_empty(),
+                "preset '{}' should have at least one source",
+                preset.id
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_error_reports_line_number() {
+        let bad = "local x = 1\nlocal y = 2\nlocal z = @@@\n";
+        let err = eval_scene(bad).unwrap_err();
+        assert_eq!(err.line(), Some(3), "raw error: {err:?}");
+    }
+
+    #[test]
+    fn sandbox_blocks_os_and_io() {
+        let script = r#"
+ems.uniform_grid({ nx = 8, ny = 8, nz = 8, dx = 1e-3 })
+ems.boundaries({ xmin = "pec", xmax = "pec", ymin = "pec", ymax = "pec", zmin = "pec", zmax = "pec" })
+assert(io == nil, "io must not exist in Luau sandbox")
+assert(os.execute == nil, "os.execute must not exist in Luau sandbox")
+"#;
+        eval_scene(script).unwrap();
+    }
+}
