@@ -37,6 +37,7 @@ fn make_bench_scene(n: usize, use_cpml: bool) -> CompiledScene {
         }],
         ports: vec![],
         probes: vec![],
+        nf2ff: None,
         sim: SimSettings {
             max_steps: 10_000,
             end_energy_db: -200.0,

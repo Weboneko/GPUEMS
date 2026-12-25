@@ -3,12 +3,12 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke};
 use gpuems_core::{BackendChoice, ProjectFile, SceneSpec};
-use gpuems_gpu::{BackendInfo, StepStats};
+use gpuems_gpu::{BackendInfo, FarFieldPattern, StepStats};
 use gpuems_lua::{PRESETS, eval_scene_named};
 
 use crate::console::{ConsolePanel, LogLevel};
 use crate::editor::LuauEditor;
-use crate::plots::SParamPlotView;
+use crate::plots::{SParamPlotView, farfield_polar_ui};
 use crate::theme::{ACCENT, BG, BORDER, OK, TEXT, TEXT_MUTED, accent_button, apply_theme};
 use crate::viewport::{FieldSliceGpuState, FieldViewport};
 use crate::viewport3d::{Scene3DGpuState, Viewport3D};
@@ -19,6 +19,7 @@ use gpuems_openems::SParamMatrix;
 enum PreviewTab {
     Slice2D,
     View3D,
+    FarField,
     SParams,
 }
 
@@ -35,6 +36,7 @@ pub struct GpuemsApp {
     viewport3d: Viewport3D,
     sparam_plot: SParamPlotView,
     sparam_matrix: Option<SParamMatrix>,
+    farfield_pattern: Option<FarFieldPattern>,
     console: ConsolePanel,
     worker: SolverWorker,
 
@@ -84,6 +86,7 @@ impl GpuemsApp {
             viewport3d: Viewport3D::default(),
             sparam_plot: SParamPlotView::default(),
             sparam_matrix: None,
+            farfield_pattern: None,
             console,
             worker,
             active_scene: None,
@@ -282,6 +285,7 @@ impl GpuemsApp {
                     self.dt_ps = dt * 1e12;
                     self.last_stats = None;
                     self.sparam_matrix = None;
+                    self.farfield_pattern = None;
                     self.running = auto_run;
                 }
                 WorkerEvent::Frame { stats, slice } => {
@@ -293,6 +297,10 @@ impl GpuemsApp {
                 }
                 WorkerEvent::SParamsReady(mat) => {
                     self.sparam_matrix = Some(mat);
+                }
+                WorkerEvent::FarFieldReady(pat) => {
+                    self.viewport3d.set_farfield_pattern(&pat);
+                    self.farfield_pattern = Some(pat);
                 }
                 WorkerEvent::Log(lvl, msg) => {
                     self.console.push(lvl, msg);
@@ -512,6 +520,16 @@ impl eframe::App for GpuemsApp {
                                     }
                                     if accent_button(
                                         ui,
+                                        "FAR-FIELD",
+                                        self.preview_tab == PreviewTab::FarField,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.preview_tab = PreviewTab::FarField;
+                                        self.worker.send(WorkerCmd::ComputeFarField);
+                                    }
+                                    if accent_button(
+                                        ui,
                                         "S-PARAMS / SMITH",
                                         self.preview_tab == PreviewTab::SParams,
                                     )
@@ -519,6 +537,11 @@ impl eframe::App for GpuemsApp {
                                     {
                                         self.preview_tab = PreviewTab::SParams;
                                         self.worker.send(WorkerCmd::ComputeSParams);
+                                    }
+                                    if self.preview_tab == PreviewTab::FarField
+                                        && accent_button(ui, "COMPUTE NF2FF", false).clicked()
+                                    {
+                                        self.worker.send(WorkerCmd::ComputeFarField);
                                     }
                                     if self.preview_tab == PreviewTab::SParams
                                         && accent_button(ui, "REFRESH S(f)", false).clicked()
@@ -557,6 +580,9 @@ impl eframe::App for GpuemsApp {
                                         quantity: self.viewport.quantity,
                                     });
                                 }
+                            }
+                            PreviewTab::FarField => {
+                                farfield_polar_ui(ui, self.farfield_pattern.as_ref());
                             }
                             PreviewTab::SParams => {
                                 self.sparam_plot.ui(

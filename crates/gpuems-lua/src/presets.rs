@@ -73,6 +73,7 @@ ems.lumped_port({
 })
 
 ems.probe({ name = "near_ez", pos = { 16, 0, 0 }, field = "ez" })
+ems.nf2ff({ freqs = { 2.4e9 }, margin = 2 })
 ems.sim({ max_steps = 2000, end_energy_db = -50 })
 
 print("Loaded 2.4 GHz dipole preset (96x96x96 grid)")

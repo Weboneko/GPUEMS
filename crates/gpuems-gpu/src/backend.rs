@@ -68,6 +68,12 @@ pub trait SolverBackend: Send {
     /// Read full 3D electric field arrays (unpadded `nx * ny * nz`) for VTR export / parity checks.
     fn read_full_e_field(&self) -> SolverResult<(Vec<f32>, Vec<f32>, Vec<f32>)>;
 
+    /// Compute 3D far-field radiation pattern from accumulated Huygens surface DFT (if enabled).
+    fn compute_farfield(
+        &self,
+        freq_idx: usize,
+    ) -> SolverResult<Option<crate::nf2ff::FarFieldPattern>>;
+
     fn probe_histories(&self) -> &[ProbeHistory];
     fn port_histories(&self) -> &[PortHistory];
     fn current_step(&self) -> usize;

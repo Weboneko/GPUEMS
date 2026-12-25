@@ -817,10 +817,87 @@ impl Viewport3D {
         self.rebuild_combined_mesh();
     }
 
-    #[allow(dead_code)]
     pub fn set_farfield_mesh(&mut self, verts: Vec<MeshVertex>) {
         self.farfield_mesh = Arc::new(verts);
         self.rebuild_combined_mesh();
+    }
+
+    /// Build a colored 3D spherical far-field directivity lobe mesh centered on the antenna.
+    pub fn set_farfield_pattern(&mut self, pat: &gpuems_gpu::FarFieldPattern) {
+        let nt = pat.thetas.len();
+        let np = pat.phis.len();
+        if nt < 2 || np < 3 {
+            self.set_farfield_mesh(Vec::new());
+            return;
+        }
+        let db_top = pat.peak_dbi;
+        let db_span = 25.0;
+        let db_floor = db_top - db_span;
+        let max_r = 0.72f32;
+
+        let sample = |ti: usize, pi: usize| -> ([f32; 3], [f32; 4]) {
+            let th = pat.thetas[ti] as f32;
+            let ph = pat.phis[pi % np] as f32;
+            let dbi = pat.directivity_dbi[pat.idx(ti, pi % np)];
+            let t = ((dbi - db_floor) / db_span).clamp(0.0, 1.0) as f32;
+            let r = 0.08 + t * max_r;
+            let pos = [
+                r * th.sin() * ph.cos(),
+                r * th.sin() * ph.sin(),
+                r * th.cos(),
+            ];
+            // Blue -> #ffab40 -> hot white gain colormap
+            let color = if t < 0.5 {
+                let u = t * 2.0;
+                [0.18 + u * 0.82, 0.35 + u * 0.32, 0.90 - u * 0.65, 0.78]
+            } else {
+                let u = (t - 0.5) * 2.0;
+                [1.0, 0.67 + u * 0.30, 0.25 + u * 0.65, 0.85]
+            };
+            (pos, color)
+        };
+
+        let mut verts = Vec::with_capacity((nt - 1) * np * 6);
+        for ti in 0..nt - 1 {
+            for pi in 0..np {
+                let (p00, c00) = sample(ti, pi);
+                let (p10, c10) = sample(ti + 1, pi);
+                let (p11, c11) = sample(ti + 1, pi + 1);
+                let (p01, c01) = sample(ti, pi + 1);
+                let n = normalize3(cross3(sub3(p10, p00), sub3(p01, p00)));
+                verts.push(MeshVertex {
+                    pos: p00,
+                    normal: n,
+                    color: c00,
+                });
+                verts.push(MeshVertex {
+                    pos: p10,
+                    normal: n,
+                    color: c10,
+                });
+                verts.push(MeshVertex {
+                    pos: p11,
+                    normal: n,
+                    color: c11,
+                });
+                verts.push(MeshVertex {
+                    pos: p00,
+                    normal: n,
+                    color: c00,
+                });
+                verts.push(MeshVertex {
+                    pos: p11,
+                    normal: n,
+                    color: c11,
+                });
+                verts.push(MeshVertex {
+                    pos: p01,
+                    normal: n,
+                    color: c01,
+                });
+            }
+        }
+        self.set_farfield_mesh(verts);
     }
 
     fn rebuild_combined_mesh(&mut self) {

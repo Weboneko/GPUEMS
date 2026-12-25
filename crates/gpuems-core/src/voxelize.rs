@@ -258,6 +258,22 @@ pub struct CompiledPort {
     pub current_edges: Vec<(u32, FieldComponent, f32)>,
 }
 
+/// One surface patch on the enclosing Huygens box for NF2FF radiation integration.
+#[derive(Debug, Clone, Copy)]
+pub struct HuygensPatch {
+    pub cell_idx: u32,
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub area: f32,
+}
+
+/// Compiled Huygens surface box for on-GPU running DFT accumulation.
+#[derive(Debug, Clone)]
+pub struct CompiledNf2ff {
+    pub freqs_hz: Vec<f64>,
+    pub patches: Vec<HuygensPatch>,
+}
+
 /// Ready-to-run compiled FDTD simulation grid & tables (shared by CPU and CubeCL backends).
 #[derive(Debug, Clone)]
 pub struct CompiledScene {
@@ -287,6 +303,7 @@ pub struct CompiledScene {
     pub sources: Vec<CompiledSourceCell>,
     pub ports: Vec<CompiledPort>,
     pub probes: Vec<CompiledProbe>,
+    pub nf2ff: Option<CompiledNf2ff>,
     pub sim: SimSettings,
 }
 
@@ -682,6 +699,13 @@ impl CompiledScene {
             })
             .collect();
 
+        // Compile NF2FF Huygens surface box if specified (or auto-derived when all faces are CPML).
+        let nf2ff = scene
+            .nf2ff
+            .as_ref()
+            .filter(|n| !n.freqs_hz.is_empty())
+            .and_then(|spec| build_huygens_box(&grid, &cpml, &dx_p, &dy_p, &dz_p, spec));
+
         Ok(Self {
             name: scene.name.clone(),
             grid,
@@ -706,6 +730,7 @@ impl CompiledScene {
             sources,
             ports,
             probes,
+            nf2ff,
             sim: scene.sim.clone(),
         })
     }
@@ -755,4 +780,121 @@ fn apply_kappa_axis(inv_e: &mut [f32], inv_h: &mut [f32], lo: &CpmlFace, hi: &Cp
         inv_e[e_idx] /= hi.kappa_e[d];
         inv_h[h_idx] /= hi.kappa_h[d];
     }
+}
+
+fn build_huygens_box(
+    grid: &Grid3D,
+    cpml: &CpmlConfig,
+    dx: &[f32],
+    dy: &[f32],
+    dz: &[f32],
+    spec: &crate::scene::Nf2ffSpec,
+) -> Option<CompiledNf2ff> {
+    let nx = grid.nx();
+    let ny = grid.ny();
+    let nz = grid.nz();
+    let m = spec.margin_cells.max(1);
+
+    let i0 = (cpml.xmin.cells + m).min(nx.saturating_sub(3));
+    let i1 = nx.saturating_sub(1 + cpml.xmax.cells + m).max(i0 + 1);
+    let j0 = (cpml.ymin.cells + m).min(ny.saturating_sub(3));
+    let j1 = ny.saturating_sub(1 + cpml.ymax.cells + m).max(j0 + 1);
+    let k0 = (cpml.zmin.cells + m).min(nz.saturating_sub(3));
+    let k1 = nz.saturating_sub(1 + cpml.zmax.cells + m).max(k0 + 1);
+
+    if i1 <= i0 + 1 || j1 <= j0 + 1 || k1 <= k0 + 1 {
+        return None;
+    }
+
+    // Center coordinates relative to box midpoint so phase shifts stay small & well-conditioned.
+    let cx = 0.5 * (grid.x[i0] + grid.x[i1]);
+    let cy = 0.5 * (grid.y[j0] + grid.y[j1]);
+    let cz = 0.5 * (grid.z[k0] + grid.z[k1]);
+
+    // Decimate very dense meshes (e.g., 457x406) so Huygens surface stays fast (~5k-25k patches).
+    let sx = ((i1 - i0) / 48).max(1);
+    let sy = ((j1 - j0) / 48).max(1);
+    let sz = ((k1 - k0) / 48).max(1);
+
+    let mut patches = Vec::new();
+
+    // -X and +X faces
+    for &(i, n_x) in &[(i0, -1.0f32), (i1, 1.0f32)] {
+        let px = (grid.x[i] - cx) as f32;
+        let mut k = k0;
+        while k < k1 {
+            let k_next = (k + sz).min(k1);
+            let dz_span = (grid.z[k_next] - grid.z[k]) as f32;
+            let pz = (grid.z[k] - cz) as f32;
+            let mut j = j0;
+            while j < j1 {
+                let j_next = (j + sy).min(j1);
+                let dy_span = (grid.y[j_next] - grid.y[j]) as f32;
+                let py = (grid.y[j] - cy) as f32;
+                patches.push(HuygensPatch {
+                    cell_idx: grid.idx(i, j, k) as u32,
+                    pos: [px, py, pz],
+                    normal: [n_x, 0.0, 0.0],
+                    area: (dy_span * dz_span).max(dy[j] * dz[k]),
+                });
+                j = j_next;
+            }
+            k = k_next;
+        }
+    }
+
+    // -Y and +Y faces
+    for &(j, n_y) in &[(j0, -1.0f32), (j1, 1.0f32)] {
+        let py = (grid.y[j] - cy) as f32;
+        let mut k = k0;
+        while k < k1 {
+            let k_next = (k + sz).min(k1);
+            let dz_span = (grid.z[k_next] - grid.z[k]) as f32;
+            let pz = (grid.z[k] - cz) as f32;
+            let mut i = i0;
+            while i < i1 {
+                let i_next = (i + sx).min(i1);
+                let dx_span = (grid.x[i_next] - grid.x[i]) as f32;
+                let px = (grid.x[i] - cx) as f32;
+                patches.push(HuygensPatch {
+                    cell_idx: grid.idx(i, j, k) as u32,
+                    pos: [px, py, pz],
+                    normal: [0.0, n_y, 0.0],
+                    area: (dx_span * dz_span).max(dx[i] * dz[k]),
+                });
+                i = i_next;
+            }
+            k = k_next;
+        }
+    }
+
+    // -Z and +Z faces
+    for &(k, n_z) in &[(k0, -1.0f32), (k1, 1.0f32)] {
+        let pz = (grid.z[k] - cz) as f32;
+        let mut j = j0;
+        while j < j1 {
+            let j_next = (j + sy).min(j1);
+            let dy_span = (grid.y[j_next] - grid.y[j]) as f32;
+            let py = (grid.y[j] - cy) as f32;
+            let mut i = i0;
+            while i < i1 {
+                let i_next = (i + sx).min(i1);
+                let dx_span = (grid.x[i_next] - grid.x[i]) as f32;
+                let px = (grid.x[i] - cx) as f32;
+                patches.push(HuygensPatch {
+                    cell_idx: grid.idx(i, j, k) as u32,
+                    pos: [px, py, pz],
+                    normal: [0.0, 0.0, n_z],
+                    area: (dx_span * dy_span).max(dx[i] * dy[j]),
+                });
+                i = i_next;
+            }
+            j = j_next;
+        }
+    }
+
+    Some(CompiledNf2ff {
+        freqs_hz: spec.freqs_hz.clone(),
+        patches,
+    })
 }

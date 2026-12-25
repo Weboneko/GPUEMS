@@ -686,6 +686,49 @@ fn energy_partial_sum_kernel(
     }
 }
 
+/// Accumulate running complex DFT of `(Ex, Ey, Ez, Hx, Hy, Hz)` on Huygens surface patches on GPU.
+/// Binds 8 storage buffers.
+#[cube(launch_unchecked)]
+fn accumulate_nf2ff_kernel(
+    ex: &Array<f32>,
+    ey: &Array<f32>,
+    ez: &Array<f32>,
+    hx: &Array<f32>,
+    hy: &Array<f32>,
+    hz: &Array<f32>,
+    patch_cells: &Array<u32>,
+    accum: &mut Array<f32>,
+    num_patches: u32,
+    ce: f32,
+    se: f32,
+    ch: f32,
+    sh: f32,
+) {
+    let p = ABSOLUTE_POS;
+    if p < num_patches as usize {
+        let g = patch_cells[p] as usize;
+        let b = p * 12usize;
+        let vx = ex[g];
+        let vy = ey[g];
+        let vz = ez[g];
+        let ux = hx[g];
+        let uy = hy[g];
+        let uz = hz[g];
+        accum[b] += vx * ce;
+        accum[b + 1usize] += vx * se;
+        accum[b + 2usize] += vy * ce;
+        accum[b + 3usize] += vy * se;
+        accum[b + 4usize] += vz * ce;
+        accum[b + 5usize] += vz * se;
+        accum[b + 6usize] += ux * ch;
+        accum[b + 7usize] += ux * sh;
+        accum[b + 8usize] += uy * ch;
+        accum[b + 9usize] += uy * sh;
+        accum[b + 10usize] += uz * ch;
+        accum[b + 11usize] += uz * sh;
+    }
+}
+
 /// Zero a device `f32` buffer in parallel via grid-stride loop (safe for any grid size on WGPU).
 #[cube(launch_unchecked)]
 fn zero_f32_kernel(buf: &mut Array<f32>, len: u32, grid_stride: u32) {
@@ -773,6 +816,11 @@ pub struct CubeClBackend<R: Runtime> {
     // Partial sums scratch for energy reduction
     energy_partials: Handle,
     energy_groups: usize,
+
+    // On-GPU Huygens surface DFT accumulators for NF2FF
+    nf2ff_patch_count: usize,
+    nf2ff_cells: Handle,
+    nf2ff_accum: Vec<Handle>,
 
     step: usize,
     peak_energy: f64,
@@ -953,6 +1001,23 @@ impl<R: Runtime> CubeClBackend<R> {
         let energy_groups = padded_len.div_ceil(256).clamp(1, 1024);
         let energy_partials = client.empty(energy_groups * std::mem::size_of::<f32>());
 
+        let (nf2ff_patch_count, nf2ff_cells, nf2ff_accum) = if let Some(nf) = &scene.nf2ff {
+            let cells: Vec<u32> = nf.patches.iter().map(|p| p.cell_idx).collect();
+            let count = cells.len();
+            let cell_buf = client.create_from_slice(bytemuck::cast_slice(&cells));
+            let zeros_nf = vec![0.0f32; count * 12];
+            let zbytes = bytemuck::cast_slice(&zeros_nf);
+            let accums = nf
+                .freqs_hz
+                .iter()
+                .map(|_| client.create_from_slice(zbytes))
+                .collect();
+            (count, cell_buf, accums)
+        } else {
+            let dummy = client.create_from_slice(bytemuck::cast_slice(&[0u32]));
+            (0, dummy, Vec::new())
+        };
+
         let probes = scene
             .probes
             .iter()
@@ -1013,6 +1078,9 @@ impl<R: Runtime> CubeClBackend<R> {
             probe_scratch_cap,
             energy_partials,
             energy_groups,
+            nf2ff_patch_count,
+            nf2ff_cells,
+            nf2ff_accum,
             step: 0,
             peak_energy: 0.0,
             probes,
@@ -1141,6 +1209,45 @@ impl<R: Runtime> CubeClBackend<R> {
                     num_samples as u32,
                     batch_step as u32,
                 );
+            }
+
+            // 7. On-GPU Huygens surface running DFT for NF2FF (if enabled)
+            if self.nf2ff_patch_count > 0
+                && let Some(nf) = &self.scene.nf2ff
+            {
+                let dt = self.scene.dt;
+                let t_e = self.step as f64 * dt;
+                let t_h = (self.step as f64 - 0.5) * dt;
+                let np = self.nf2ff_patch_count as u32;
+                let groups = np.div_ceil(256).max(1);
+                for (fi, &freq) in nf.freqs_hz.iter().enumerate() {
+                    let w = 2.0 * std::f64::consts::PI * freq;
+                    let ce = (w * t_e).cos() as f32;
+                    let se = -(w * t_e).sin() as f32;
+                    let ch = (w * t_h).cos() as f32;
+                    let sh = -(w * t_h).sin() as f32;
+                    accumulate_nf2ff_kernel::launch_unchecked::<R>(
+                        &self.client,
+                        CubeCount::Static(groups, 1, 1),
+                        CubeDim::new_1d(256),
+                        ArrayArg::from_raw_parts(self.ex.clone(), len),
+                        ArrayArg::from_raw_parts(self.ey.clone(), len),
+                        ArrayArg::from_raw_parts(self.ez.clone(), len),
+                        ArrayArg::from_raw_parts(self.hx.clone(), len),
+                        ArrayArg::from_raw_parts(self.hy.clone(), len),
+                        ArrayArg::from_raw_parts(self.hz.clone(), len),
+                        ArrayArg::from_raw_parts(self.nf2ff_cells.clone(), self.nf2ff_patch_count),
+                        ArrayArg::from_raw_parts(
+                            self.nf2ff_accum[fi].clone(),
+                            self.nf2ff_patch_count * 12,
+                        ),
+                        np,
+                        ce,
+                        se,
+                        ch,
+                        sh,
+                    );
+                }
             }
         }
     }
@@ -1601,6 +1708,24 @@ impl<R: Runtime> SolverBackend for CubeClBackend<R> {
         Ok((ex, ey, ez))
     }
 
+    fn compute_farfield(
+        &self,
+        freq_idx: usize,
+    ) -> SolverResult<Option<crate::nf2ff::FarFieldPattern>> {
+        let Some(nf) = &self.scene.nf2ff else {
+            return Ok(None);
+        };
+        let Some(handle) = self.nf2ff_accum.get(freq_idx) else {
+            return Ok(None);
+        };
+        let bytes = self
+            .client
+            .read_one(handle.clone())
+            .map_err(|e| SolverError::Gpu(format!("{e:?}")))?;
+        let dft: &[f32] = bytemuck::cast_slice(&bytes);
+        Ok(crate::nf2ff::compute_farfield(nf, freq_idx, dft, 37, 72))
+    }
+
     fn probe_histories(&self) -> &[ProbeHistory] {
         &self.probes
     }
@@ -1651,6 +1776,9 @@ impl<R: Runtime> SolverBackend for CubeClBackend<R> {
         for p in &mut self.ports {
             p.voltage.clear();
             p.current.clear();
+        }
+        for acc in &self.nf2ff_accum {
+            self.zero_buffer(acc, self.nf2ff_patch_count * 12);
         }
         Ok(())
     }

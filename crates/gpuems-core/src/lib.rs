@@ -13,12 +13,13 @@ pub use grid::{Grid3D, WARP_ALIGN, align_warp};
 pub use project::{BackendChoice, OpenEmsConfig, PROJECT_SCHEMA_VERSION, ProjectFile};
 pub use scene::{
     Axis, Boundaries, BoundaryType, ExcitationSpec, FieldComponent, FieldQuantity, LumpedPortSpec,
-    MaterialSpec, PrimitiveKind, PrimitiveSpec, ProbeSpec, SceneSpec, SimSettings, SlicePlane,
-    SourceSpec,
+    MaterialSpec, Nf2ffSpec, PrimitiveKind, PrimitiveSpec, ProbeSpec, SceneSpec, SimSettings,
+    SlicePlane, SourceSpec,
 };
 pub use voxelize::{
-    CompiledPort, CompiledProbe, CompiledScene, CompiledSourceCell, CpmlConfig, CpmlFace,
-    MaterialLut, pack_mat_ids, unpack_ex_id, unpack_ey_id, unpack_ez_id, unpack_h_id,
+    CompiledNf2ff, CompiledPort, CompiledProbe, CompiledScene, CompiledSourceCell, CpmlConfig,
+    CpmlFace, HuygensPatch, MaterialLut, pack_mat_ids, unpack_ex_id, unpack_ey_id, unpack_ez_id,
+    unpack_h_id,
 };
 
 #[cfg(test)]
@@ -81,6 +82,7 @@ mod tests {
             sources: vec![],
             ports: vec![],
             probes: vec![],
+            nf2ff: None,
             sim: SimSettings::default(),
         };
 

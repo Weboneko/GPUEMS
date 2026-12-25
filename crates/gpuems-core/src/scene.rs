@@ -412,6 +412,15 @@ impl Default for SimSettings {
     }
 }
 
+/// Near-to-Far-Field (NF2FF) enclosing Huygens surface specification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Nf2ffSpec {
+    /// Target far-field evaluation frequencies [Hz].
+    pub freqs_hz: Vec<f64>,
+    /// Cells of margin inside the CPML/domain boundary (default 2).
+    pub margin_cells: usize,
+}
+
 /// Declarative electromagnetic simulation scene (produced by Luau or Rust API).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneSpec {
@@ -424,6 +433,8 @@ pub struct SceneSpec {
     pub sources: Vec<SourceSpec>,
     pub ports: Vec<LumpedPortSpec>,
     pub probes: Vec<ProbeSpec>,
+    #[serde(default)]
+    pub nf2ff: Option<Nf2ffSpec>,
     pub sim: SimSettings,
 }
 

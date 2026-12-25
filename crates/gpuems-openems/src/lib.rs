@@ -52,6 +52,7 @@ mod tests {
             }],
             ports: vec![],
             probes: vec![],
+            nf2ff: None,
             sim: SimSettings::default(),
         };
 

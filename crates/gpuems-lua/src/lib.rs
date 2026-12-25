@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use gpuems_core::{
     Axis, Boundaries, BoundaryType, ExcitationSpec, FieldComponent, Grid3D, LumpedPortSpec,
-    MaterialSpec, PrimitiveKind, PrimitiveSpec, ProbeSpec, SceneSpec, SimSettings, SourceSpec,
+    MaterialSpec, Nf2ffSpec, PrimitiveKind, PrimitiveSpec, ProbeSpec, SceneSpec, SimSettings,
+    SourceSpec,
 };
 use mlua::{Lua, Result as LuaResult, Table, Value};
 
@@ -32,6 +33,7 @@ struct BuilderState {
     sources: Vec<SourceSpec>,
     ports: Vec<LumpedPortSpec>,
     probes: Vec<ProbeSpec>,
+    nf2ff: Option<Nf2ffSpec>,
     sim: SimSettings,
     logs: Vec<String>,
 }
@@ -52,6 +54,7 @@ impl Default for BuilderState {
             sources: Vec::new(),
             ports: Vec::new(),
             probes: Vec::new(),
+            nf2ff: None,
             sim: SimSettings::default(),
             logs: Vec::new(),
         }
@@ -96,6 +99,7 @@ pub fn eval_scene_named(source: &str, chunk_name: &str) -> Result<EvalOutput, Sc
         sources: std::mem::take(&mut st.sources),
         ports: std::mem::take(&mut st.ports),
         probes: std::mem::take(&mut st.probes),
+        nf2ff: st.nf2ff.take(),
         sim: st.sim.clone(),
     };
     scene.validate()?;
@@ -439,6 +443,24 @@ fn register_ems_api(lua: &Lua, state: Arc<Mutex<BuilderState>>) -> LuaResult<()>
                 let field_s: String = cfg.get("field")?;
                 let field = parse_field(&field_s)?;
                 guard.probes.push(ProbeSpec { name, pos, field });
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ems.nf2ff({ freqs = { 2.4e9 }, margin = 2 })
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "nf2ff",
+            lua.create_function(move |_, cfg: Table| {
+                let freqs_tbl: Table = cfg.get("freqs")?;
+                let freqs_hz = read_f64_vec(&freqs_tbl, 1.0)?;
+                let margin_cells = cfg.get::<Option<usize>>("margin")?.unwrap_or(2);
+                st.lock().unwrap().nf2ff = Some(Nf2ffSpec {
+                    freqs_hz,
+                    margin_cells,
+                });
                 Ok(())
             })?,
         )?;

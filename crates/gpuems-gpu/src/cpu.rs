@@ -74,6 +74,8 @@ pub struct CpuBackend {
     peak_energy: f64,
     probes: Vec<ProbeHistory>,
     ports: Vec<PortHistory>,
+    /// Accumulated complex Huygens surface DFT per frequency (`n_freqs * n_patches * 12`).
+    nf2ff_dft: Vec<Vec<f32>>,
 }
 
 impl CpuBackend {
@@ -108,6 +110,17 @@ impl CpuBackend {
             })
             .collect();
 
+        let nf2ff_dft = scene
+            .nf2ff
+            .as_ref()
+            .map(|n| {
+                n.freqs_hz
+                    .iter()
+                    .map(|_| vec![0.0f32; n.patches.len() * 12])
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Self {
             scene,
             ex: vec![0.0; len],
@@ -123,6 +136,7 @@ impl CpuBackend {
             peak_energy: 0.0,
             probes,
             ports,
+            nf2ff_dft,
         }
     }
 
@@ -724,6 +738,39 @@ impl CpuBackend {
             port_hist.voltage.push(v_sum);
             port_hist.current.push(i_sum);
         }
+
+        // Accumulate running Huygens surface DFT for NF2FF (if enabled).
+        if let Some(nf) = &self.scene.nf2ff {
+            let dt = self.scene.dt;
+            let t_e = self.step as f64 * dt;
+            let t_h = (self.step as f64 - 0.5) * dt;
+            for (fi, &freq) in nf.freqs_hz.iter().enumerate() {
+                let w = 2.0 * std::f64::consts::PI * freq;
+                let ce = (w * t_e).cos() as f32;
+                let se = -(w * t_e).sin() as f32;
+                let ch = (w * t_h).cos() as f32;
+                let sh = -(w * t_h).sin() as f32;
+                let buf = &mut self.nf2ff_dft[fi];
+                for (p, patch) in nf.patches.iter().enumerate() {
+                    let g = patch.cell_idx as usize;
+                    let b = p * 12;
+                    let (ex, ey, ez) = (self.ex[g], self.ey[g], self.ez[g]);
+                    let (hx, hy, hz) = (self.hx[g], self.hy[g], self.hz[g]);
+                    buf[b] += ex * ce;
+                    buf[b + 1] += ex * se;
+                    buf[b + 2] += ey * ce;
+                    buf[b + 3] += ey * se;
+                    buf[b + 4] += ez * ce;
+                    buf[b + 5] += ez * se;
+                    buf[b + 6] += hx * ch;
+                    buf[b + 7] += hx * sh;
+                    buf[b + 8] += hy * ch;
+                    buf[b + 9] += hy * sh;
+                    buf[b + 10] += hz * ch;
+                    buf[b + 11] += hz * sh;
+                }
+            }
+        }
     }
 
     fn compute_e_energy(&self) -> f64 {
@@ -894,6 +941,19 @@ impl SolverBackend for CpuBackend {
         Ok((ex, ey, ez))
     }
 
+    fn compute_farfield(
+        &self,
+        freq_idx: usize,
+    ) -> SolverResult<Option<crate::nf2ff::FarFieldPattern>> {
+        let Some(nf) = &self.scene.nf2ff else {
+            return Ok(None);
+        };
+        let Some(buf) = self.nf2ff_dft.get(freq_idx) else {
+            return Ok(None);
+        };
+        Ok(crate::nf2ff::compute_farfield(nf, freq_idx, buf, 37, 72))
+    }
+
     fn probe_histories(&self) -> &[ProbeHistory] {
         &self.probes
     }
@@ -928,6 +988,9 @@ impl SolverBackend for CpuBackend {
         for p in &mut self.ports {
             p.voltage.clear();
             p.current.clear();
+        }
+        for buf in &mut self.nf2ff_dft {
+            buf.fill(0.0);
         }
         Ok(())
     }

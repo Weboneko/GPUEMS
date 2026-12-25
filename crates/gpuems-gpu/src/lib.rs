@@ -5,6 +5,7 @@ pub mod cpu;
 #[cfg(any(feature = "cuda", feature = "wgpu", feature = "hip"))]
 pub mod cubecl_backend;
 pub mod error;
+pub mod nf2ff;
 
 use gpuems_core::{BackendChoice, CompiledScene};
 
@@ -13,6 +14,7 @@ pub use cpu::CpuBackend;
 #[cfg(any(feature = "cuda", feature = "wgpu", feature = "hip"))]
 pub use cubecl_backend::CubeClBackend;
 pub use error::{SolverError, SolverResult};
+pub use nf2ff::FarFieldPattern;
 
 /// Construct a solver backend matching `choice`, returning a clear error if unavailable.
 pub fn create_backend(
@@ -161,6 +163,7 @@ mod tests {
                 pos: [0.0, 4e-3, 0.0],
                 field: FieldComponent::Ez,
             }],
+            nf2ff: None,
             sim: SimSettings {
                 max_steps: 500,
                 end_energy_db: -100.0,
@@ -205,6 +208,7 @@ mod tests {
                 pos: [0.01, 0.006, 0.0],
                 field: FieldComponent::Ez,
             }],
+            nf2ff: None,
             sim: SimSettings {
                 max_steps: 2048,
                 end_energy_db: -200.0,
@@ -270,6 +274,7 @@ mod tests {
             }],
             ports: vec![],
             probes: vec![],
+            nf2ff: None,
             sim: SimSettings {
                 max_steps: 500,
                 end_energy_db: -80.0,
@@ -343,5 +348,65 @@ mod tests {
             cpu_stats.energy, gpu_stats.energy, gpu_stats.mcells_per_sec
         );
         assert!(err < 1e-4, "CUDA diverged from CPU reference: L2={err:.3e}");
+    }
+
+    /// Verify Huygens NF2FF directivity of a short Z-directed dipole matches analytical ~1.76 dBi.
+    #[test]
+    fn nf2ff_short_dipole_matches_analytical_directivity() {
+        let grid = Grid3D::uniform(34, 34, 34, 2.5e-3, 2.5e-3, 2.5e-3).unwrap();
+        let scene = SceneSpec {
+            name: "nf2ff_dipole".into(),
+            grid,
+            materials: vec![],
+            primitives: vec![],
+            boundaries: Boundaries::all_cpml(8),
+            excitation: ExcitationSpec::Gaussian {
+                f0: 2.4e9,
+                fc: 2.0e9,
+            },
+            sources: vec![SourceSpec {
+                field: FieldComponent::Ez,
+                start: [0.0, 0.0, 0.0],
+                stop: [0.0, 0.0, 0.0],
+                amplitude: 1.0,
+                hard: false,
+            }],
+            ports: vec![],
+            probes: vec![],
+            nf2ff: Some(gpuems_core::Nf2ffSpec {
+                freqs_hz: vec![2.4e9],
+                margin_cells: 2,
+            }),
+            sim: SimSettings {
+                max_steps: 400,
+                end_energy_db: -60.0,
+                cfl_safety: 0.98,
+            },
+        };
+
+        let compiled = CompiledScene::compile(&scene).unwrap();
+        let mut solver = CpuBackend::new(compiled);
+        solver.step_batch(260).unwrap();
+
+        let pat = solver
+            .compute_farfield(0)
+            .unwrap()
+            .expect("NF2FF pattern should be computed");
+        eprintln!(
+            "[NF2FF Hertzian dipole] peak_dbi={:.2} dBi (analytical 1.76 dBi), P_rad={:.3e}",
+            pat.peak_dbi, pat.total_radiated_power
+        );
+        assert!(
+            (pat.peak_dbi - 1.76).abs() < 0.4,
+            "expected ~1.76 dBi for short dipole, got {:.2} dBi",
+            pat.peak_dbi
+        );
+        // Equatorial directivity (theta=90 deg) must strongly exceed polar null (theta=0 deg)
+        let d_pole = pat.directivity_dbi[pat.idx(0, 0)];
+        let d_eq = pat.directivity_dbi[pat.idx(pat.thetas.len() / 2, 0)];
+        assert!(
+            d_eq - d_pole > 15.0,
+            "expected >15 dB polar null, got eq={d_eq:.1} dBi vs pole={d_pole:.1} dBi"
+        );
     }
 }

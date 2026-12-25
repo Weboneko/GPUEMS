@@ -5,10 +5,12 @@ use std::time::Duration;
 
 use eframe::egui;
 use gpuems_core::{
-    BackendChoice, CompiledScene, ExcitationSpec, FieldQuantity, PrimitiveSpec, SceneSpec,
-    SlicePlane,
+    BackendChoice, BoundaryType, CompiledScene, ExcitationSpec, FieldQuantity, Nf2ffSpec,
+    PrimitiveSpec, SceneSpec, SlicePlane,
 };
-use gpuems_gpu::{BackendInfo, FieldSlice2D, SolverBackend, StepStats, create_backend};
+use gpuems_gpu::{
+    BackendInfo, FarFieldPattern, FieldSlice2D, SolverBackend, StepStats, create_backend,
+};
 use gpuems_openems::{FrequencySweep, PortWaveform, SParamMatrix};
 
 use crate::console::LogLevel;
@@ -29,6 +31,7 @@ pub enum WorkerCmd {
         quantity: FieldQuantity,
     },
     ComputeSParams,
+    ComputeFarField,
     SweepAllPorts {
         backend: BackendChoice,
     },
@@ -52,6 +55,7 @@ pub enum WorkerEvent {
     },
     SliceOnly(FieldSlice2D),
     SParamsReady(SParamMatrix),
+    FarFieldReady(FarFieldPattern),
     Log(LogLevel, String),
     Finished,
 }
@@ -225,12 +229,31 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
                     need_slice_refresh = true;
                 }
                 WorkerCmd::LoadScene {
-                    scene,
+                    mut scene,
                     backend,
                     auto_run,
                 } => {
                     running = false;
                     cached_sparam = None;
+                    // Auto-enable NF2FF at excitation f0 if all 6 faces are CPML and user didn't specify one.
+                    let all_cpml = matches!(scene.boundaries.xmin, BoundaryType::Cpml { .. })
+                        && matches!(scene.boundaries.xmax, BoundaryType::Cpml { .. })
+                        && matches!(scene.boundaries.ymin, BoundaryType::Cpml { .. })
+                        && matches!(scene.boundaries.ymax, BoundaryType::Cpml { .. })
+                        && matches!(scene.boundaries.zmin, BoundaryType::Cpml { .. })
+                        && matches!(scene.boundaries.zmax, BoundaryType::Cpml { .. });
+                    if scene.nf2ff.is_none() && all_cpml {
+                        let f0 = match scene.excitation {
+                            ExcitationSpec::Gaussian { f0, fc: _ } if f0 > 0.0 => f0,
+                            ExcitationSpec::Gaussian { fc, .. } => fc,
+                            ExcitationSpec::Sinusoid { f0 } => f0,
+                            ExcitationSpec::Dirac => 2.4e9,
+                        };
+                        scene.nf2ff = Some(Nf2ffSpec {
+                            freqs_hz: vec![f0],
+                            margin_cells: 2,
+                        });
+                    }
                     match CompiledScene::compile(&scene) {
                         Ok(compiled) => {
                             let dt = compiled.dt;
@@ -317,6 +340,31 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
                                 LogLevel::Warn,
                                 "No lumped ports in active scene to compute S-parameters.".into(),
                             ));
+                        }
+                    }
+                }
+                WorkerCmd::ComputeFarField => {
+                    if let Some(s) = &solver {
+                        match s.compute_farfield(0) {
+                            Ok(Some(pat)) => {
+                                emit(WorkerEvent::Log(
+                                    LogLevel::Info,
+                                    format!(
+                                        "NF2FF @ {:.3} GHz: peak directivity = {:.2} dBi",
+                                        pat.freq_hz * 1e-9,
+                                        pat.peak_dbi
+                                    ),
+                                ));
+                                emit(WorkerEvent::FarFieldReady(pat));
+                            }
+                            Ok(None) => emit(WorkerEvent::Log(
+                                LogLevel::Warn,
+                                "NF2FF unavailable (requires CPML boundaries / ems.nf2ff).".into(),
+                            )),
+                            Err(e) => emit(WorkerEvent::Log(
+                                LogLevel::Error,
+                                format!("NF2FF failed: {e}"),
+                            )),
                         }
                     }
                 }
@@ -527,6 +575,17 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
                             {
                                 cached_sparam = Some(mat.clone());
                                 emit(WorkerEvent::SParamsReady(mat));
+                            }
+                            if let Ok(Some(pat)) = s.compute_farfield(0) {
+                                emit(WorkerEvent::Log(
+                                    LogLevel::Info,
+                                    format!(
+                                        "NF2FF @ {:.3} GHz: peak directivity = {:.2} dBi",
+                                        pat.freq_hz * 1e-9,
+                                        pat.peak_dbi
+                                    ),
+                                ));
+                                emit(WorkerEvent::FarFieldReady(pat));
                             }
                             emit(WorkerEvent::Log(
                                 LogLevel::Perf,

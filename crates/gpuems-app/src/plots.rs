@@ -348,3 +348,143 @@ impl SParamPlotView {
         }
     }
 }
+
+/// 2D E-plane & H-plane polar far-field directivity plot (`dBi`).
+pub fn farfield_polar_ui(ui: &mut egui::Ui, pattern: Option<&gpuems_gpu::FarFieldPattern>) {
+    Frame::new()
+        .fill(BG)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("FAR-FIELD RADIATION PATTERN (NF2FF)").color(ACCENT));
+                if let Some(p) = pattern {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "f = {:.3} GHz | Peak Directivity = {:.2} dBi | P_rad = {:.3e}",
+                            p.freq_hz * 1e-9,
+                            p.peak_dbi,
+                            p.total_radiated_power,
+                        ))
+                        .color(OK),
+                    );
+                }
+            });
+        });
+
+    Frame::new()
+        .fill(BG_DARK)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            let Some(pat) = pattern else {
+                let avail = ui.available_size().max(Vec2::splat(80.0));
+                let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "NO FAR-FIELD DATA YET — RUN A CPML SIMULATION (WITH ems.nf2ff OR CLICK COMPUTE)",
+                    egui::FontId::monospace(11.5),
+                    TEXT_MUTED,
+                );
+                return;
+            };
+
+            let avail = ui.available_size().max(Vec2::new(260.0, 180.0));
+            let half_w = ((avail.x - 10.0) * 0.5).max(120.0);
+            let e_cut = pat.e_plane_cut_dbi();
+            let h_cut = pat.h_plane_cut_dbi();
+
+            ui.horizontal_top(|ui| {
+                paint_polar_cut(
+                    ui,
+                    Vec2::new(half_w, avail.y),
+                    "E-PLANE (PHI = 0 DEG)",
+                    &e_cut,
+                    pat.peak_dbi,
+                    ACCENT,
+                );
+                paint_polar_cut(
+                    ui,
+                    Vec2::new(half_w, avail.y),
+                    "H-PLANE (PHI = 90 DEG)",
+                    &h_cut,
+                    pat.peak_dbi,
+                    Color32::from_rgb(0x4f, 0xc3, 0xf7),
+                );
+            });
+        });
+}
+
+fn paint_polar_cut(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    title: &str,
+    cut: &[(f64, f64)],
+    peak_dbi: f64,
+    trace_color: Color32,
+) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let p = ui.painter().with_clip_rect(rect);
+
+    p.text(
+        Pos2::new(rect.center().x, rect.top() + 10.0),
+        egui::Align2::CENTER_CENTER,
+        title,
+        egui::FontId::monospace(11.0),
+        trace_color,
+    );
+
+    let r_max = (rect.width().min(rect.height() - 28.0) * 0.5 - 16.0).max(24.0);
+    let c = Pos2::new(rect.center().x, rect.center().y + 10.0);
+    let grid_s = Stroke::new(1.0, Color32::from_rgb(0x30, 0x30, 0x30));
+
+    p.circle_filled(c, r_max, Color32::from_rgb(0x14, 0x14, 0x14));
+    let db_top = (peak_dbi / 5.0).ceil() * 5.0;
+    let db_span = 30.0;
+    let db_floor = db_top - db_span;
+
+    for ring in 1..=3 {
+        let frac = ring as f32 / 3.0;
+        let rad = r_max * frac;
+        p.circle_stroke(c, rad, grid_s);
+        let lbl_db = db_floor + db_span * frac as f64;
+        p.text(
+            Pos2::new(c.x + 3.0, c.y - rad + 2.0),
+            egui::Align2::LEFT_TOP,
+            format!("{lbl_db:.0}"),
+            egui::FontId::monospace(9.5),
+            TEXT_MUTED,
+        );
+    }
+
+    for deg in (0..360).step_by(30) {
+        let a = (deg as f32).to_radians();
+        let dx = a.sin();
+        let dy = -a.cos();
+        p.line_segment([c, Pos2::new(c.x + dx * r_max, c.y + dy * r_max)], grid_s);
+        if deg % 90 == 0 {
+            p.text(
+                Pos2::new(c.x + dx * (r_max + 10.0), c.y + dy * (r_max + 10.0)),
+                egui::Align2::CENTER_CENTER,
+                format!("{deg}°"),
+                egui::FontId::monospace(9.5),
+                TEXT_MUTED,
+            );
+        }
+    }
+
+    let mut pts = Vec::with_capacity(cut.len());
+    for &(theta, dbi) in cut {
+        let norm = ((dbi - db_floor) / db_span).clamp(0.0, 1.0) as f32;
+        let rad = norm * r_max;
+        let a = theta as f32;
+        pts.push(Pos2::new(c.x + a.sin() * rad, c.y - a.cos() * rad));
+    }
+    if pts.len() >= 2 {
+        p.add(egui::Shape::line(pts, Stroke::new(2.0, trace_color)));
+    }
+}
