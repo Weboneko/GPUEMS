@@ -2052,6 +2052,8 @@ dependencies = [
  "gpuems-openems",
  "gpuems-qucs",
  "rfd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

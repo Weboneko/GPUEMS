@@ -6,7 +6,7 @@ use eframe::egui::{
 use gpuems_openems::SParamMatrix;
 use gpuems_qucs::{
     ComponentInst, ComponentKind, PhysicalLayout, Schematic, Wire, build_physical_layout,
-    compile_to_luau, electrical_length_mm, schematic_presets, simulate_fast, synthesize_mlin_width,
+    compile_to_luau, electrical_length_mm, simulate_fast, synthesize_mlin_width,
 };
 
 use crate::plots::SParamPlotView;
@@ -37,8 +37,6 @@ struct SchematicSnapshot {
 pub struct SchematicWorkspace {
     pub schematic: Schematic,
     pub modified: bool,
-    presets: Vec<Schematic>,
-    selected_preset: usize,
     tool: EditorTool,
     canvas_view: CanvasView,
     selected_id: Option<u32>,
@@ -68,8 +66,7 @@ pub struct SchematicWorkspace {
 
 impl Default for SchematicWorkspace {
     fn default() -> Self {
-        let presets = schematic_presets();
-        let sch = presets[0].clone();
+        let sch = Schematic::default();
         let t0 = Instant::now();
         let fast_sparam = simulate_fast(&sch);
         let fast_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -77,8 +74,6 @@ impl Default for SchematicWorkspace {
         Self {
             schematic: sch,
             modified: false,
-            presets,
-            selected_preset: 0,
             tool: EditorTool::Select,
             canvas_view: CanvasView::Schematic,
             selected_id: None,
@@ -225,6 +220,31 @@ impl SchematicWorkspace {
         self.dirty = true;
     }
 
+    pub fn load_schematic(&mut self, sch: Schematic) {
+        self.schematic = sch;
+        self.selected_id = None;
+        self.wire_start = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.pending_drag_undo = None;
+        self.modified = false;
+        self.recompute_fast();
+    }
+
+    pub fn fast_sparam(&self) -> &SParamMatrix {
+        &self.fast_sparam
+    }
+
+    pub fn status_summary(&self) -> String {
+        format!(
+            "FAST RF: {:.2} ms | {} comps | {} wires | {} traces",
+            self.fast_ms,
+            self.schematic.components.len(),
+            self.schematic.wires.len(),
+            self.layout_preview.boxes.len()
+        )
+    }
+
     pub fn compile_action(&mut self) -> SchematicAction {
         let (luau, layout) = compile_to_luau(&self.schematic);
         self.layout_preview = layout;
@@ -351,38 +371,26 @@ impl SchematicWorkspace {
     }
 
     fn left_palette_and_inspector(&mut self, ui: &mut egui::Ui) {
-        // Preset selector
+        // Active project schematic header (no hardcoded presets)
         Frame::new()
             .fill(BG_DARK)
             .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(CornerRadius::ZERO)
             .inner_margin(Margin::same(6))
             .show(ui, |ui| {
-                ui.label(RichText::new("RF SCHEMATIC PRESETS").color(ACCENT).small());
+                ui.label(RichText::new("PROJECT SCHEMATIC").color(ACCENT).small());
                 ui.horizontal(|ui| {
-                    let lbl = self.presets[self.selected_preset].name.clone();
-                    let mut picked_preset = None;
-                    egui::ComboBox::from_id_salt("qucs_preset_combo")
-                        .selected_text(lbl)
-                        .width(205.0)
-                        .show_ui(ui, |ui| {
-                            for (i, p) in self.presets.iter().enumerate() {
-                                if ui
-                                    .selectable_label(self.selected_preset == i, &p.name)
-                                    .clicked()
-                                {
-                                    picked_preset = Some(i);
-                                }
-                            }
-                        });
-                    if let Some(i) = picked_preset {
-                        self.push_undo();
-                        self.selected_preset = i;
-                        self.schematic = self.presets[i].clone();
-                        self.selected_id = None;
-                        self.dirty = true;
+                    let before = self.snapshot();
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.schematic.name).desired_width(185.0),
+                    );
+                    if resp.changed() {
+                        self.record_continuous_edit(before);
                     }
-                    if accent_button(ui, "NEW", false).clicked() {
+                    if accent_button(ui, "CLEAR", false)
+                        .on_hover_text("Clear all components and wires (undoable)")
+                        .clicked()
+                    {
                         self.clear_schematic();
                     }
                 });
@@ -1108,17 +1116,21 @@ mod tests {
     #[test]
     fn schematic_undo_redo_and_drag_coalescing() {
         let mut ws = SchematicWorkspace::default();
-        let initial_count = ws.schematic.components.len();
-        assert!(!ws.can_undo());
+        let c1 = ws.make_component("MLIN", 0, 0);
+        let id = c1.id;
+        ws.push_undo();
+        ws.schematic.components.push(c1);
+        ws.selected_id = Some(id);
+        assert_eq!(ws.schematic.components.len(), 1);
+        assert!(ws.can_undo());
 
         // Discrete delete -> undo -> redo
-        ws.selected_id = Some(ws.schematic.components[0].id);
         ws.delete_selected();
-        assert_eq!(ws.schematic.components.len(), initial_count - 1);
+        assert_eq!(ws.schematic.components.len(), 0);
         assert!(ws.undo());
-        assert_eq!(ws.schematic.components.len(), initial_count);
+        assert_eq!(ws.schematic.components.len(), 1);
         assert!(ws.redo());
-        assert_eq!(ws.schematic.components.len(), initial_count - 1);
+        assert_eq!(ws.schematic.components.len(), 0);
 
         // Continuous drag coalesces multiple intermediate updates into one undo step
         ws.undo();

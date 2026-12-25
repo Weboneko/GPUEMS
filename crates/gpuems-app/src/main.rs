@@ -4,11 +4,13 @@ mod app;
 mod console;
 mod editor;
 mod plots;
+mod projects_ui;
 mod schematic_ui;
 mod theme;
 mod viewport;
 mod viewport3d;
 mod worker;
+mod workspace;
 
 use eframe::egui;
 

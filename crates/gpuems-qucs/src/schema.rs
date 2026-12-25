@@ -226,6 +226,18 @@ pub struct Schematic {
     pub wires: Vec<Wire>,
 }
 
+impl Default for Schematic {
+    fn default() -> Self {
+        Self {
+            name: "Untitled Schematic".into(),
+            substrate: Substrate::default(),
+            sweep: SweepConfig::default(),
+            components: Vec::new(),
+            wires: Vec::new(),
+        }
+    }
+}
+
 impl Schematic {
     pub fn next_id(&self) -> u32 {
         self.components.iter().map(|c| c.id).max().unwrap_or(0) + 1

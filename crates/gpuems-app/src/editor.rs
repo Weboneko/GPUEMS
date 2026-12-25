@@ -155,9 +155,16 @@ impl LuauEditor {
         self.error_message = None;
     }
 
-    /// Render the left Luau script editor pane. Returns `true` if the user triggered Compile/Run.
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+    /// Render the left Luau script editor pane.
+    /// Returns `(trigger_compile, optional_new_variant_index)`.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        variants: &[gpuems_core::ProjectVariant],
+        active_variant: usize,
+    ) -> (bool, Option<usize>) {
         let mut trigger_reload = false;
+        let mut picked_variant = None;
 
         // Intercept Ctrl+Shift+Z / Ctrl+Y (Redo) before Ctrl+Z (Undo) so TextEdit never double-handles
         // and so undo/redo keeps working even after clicking outside the text box.
@@ -185,13 +192,34 @@ impl LuauEditor {
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("LUAU SCRIPT").color(ACCENT));
+                    ui.label(RichText::new("LUAU").color(ACCENT));
                     let name = if self.dirty {
                         format!("{}*", self.file_label)
                     } else {
                         self.file_label.clone()
                     };
                     ui.label(RichText::new(name).color(TEXT_MUTED));
+
+                    if variants.len() > 1 {
+                        let cur_lbl = variants
+                            .get(active_variant)
+                            .map(|v| v.label.as_str())
+                            .unwrap_or("Variant");
+                        egui::ComboBox::from_id_salt("project_variant_combo")
+                            .selected_text(cur_lbl)
+                            .width(175.0)
+                            .show_ui(ui, |ui| {
+                                for (idx, v) in variants.iter().enumerate() {
+                                    let resp = ui.selectable_label(active_variant == idx, &v.label);
+                                    if !v.description.is_empty() {
+                                        resp.clone().on_hover_text(&v.description);
+                                    }
+                                    if resp.clicked() && idx != active_variant {
+                                        picked_variant = Some(idx);
+                                    }
+                                }
+                            });
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if accent_button(ui, "COMPILE [Ctrl+Enter]", true).clicked() {
@@ -298,7 +326,7 @@ impl LuauEditor {
                     });
             });
 
-        trigger_reload
+        (trigger_reload, picked_variant)
     }
 }
 
