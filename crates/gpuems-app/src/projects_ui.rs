@@ -131,8 +131,14 @@ impl ProjectsHub {
                             for (idx, dir) in workspace.workspace_dirs.iter().enumerate() {
                                 ui.horizontal(|ui| {
                                     let short = short_display_path(dir);
-                                    ui.label(RichText::new(short).color(TEXT).small())
-                                        .on_hover_text(dir.display().to_string());
+                                    let path_w = (ui.available_width() - 28.0).max(60.0);
+                                    ui.add_sized(
+                                        [path_w, 16.0],
+                                        egui::Label::new(RichText::new(short).color(TEXT).small())
+                                            .truncate()
+                                            .halign(egui::Align::LEFT),
+                                    )
+                                    .on_hover_text(dir.display().to_string());
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -334,11 +340,22 @@ impl ProjectsHub {
                                         .show(ui, |ui| {
                                             ui.set_width(col_w - 22.0);
                                             ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(&card.project.name)
-                                                        .color(if is_active { ACCENT } else { TEXT })
-                                                        .strong(),
-                                                );
+                                                let title_w = (ui.available_width() - 120.0).max(80.0);
+                                                ui.add_sized(
+                                                    [title_w, 18.0],
+                                                    egui::Label::new(
+                                                        RichText::new(&card.project.name)
+                                                            .color(if is_active {
+                                                                ACCENT
+                                                            } else {
+                                                                TEXT
+                                                            })
+                                                            .strong(),
+                                                    )
+                                                    .truncate()
+                                                    .halign(egui::Align::LEFT),
+                                                )
+                                                .on_hover_text(&card.project.name);
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {

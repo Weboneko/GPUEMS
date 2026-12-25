@@ -762,26 +762,26 @@ impl GpuemsApp {
                     } else {
                         ""
                     };
-                    ui.label(
-                        RichText::new(format!("PROJECT: {}{}", self.project.name, dirty_mark))
-                            .color(ACCENT)
-                            .small(),
-                    );
+                    let left_reserve = 330.0;
+                    let left_w = (ui.available_width() - left_reserve).max(120.0);
+                    let mut left_txt = format!("PROJECT: {}{}", self.project.name, dirty_mark);
                     if let Some(v) = self.project.variants.get(self.active_variant) {
-                        ui.label(RichText::new(format!("[{}]", v.label)).color(TEXT).small());
+                        left_txt.push_str(&format!("  [{}]", v.label));
                     }
                     if let Some(info) = &self.backend_info {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!(
-                                "{}: {}",
-                                self.backend.label(),
-                                info.device_name
-                            ))
-                            .color(TEXT_MUTED)
-                            .small(),
-                        );
+                        left_txt.push_str(&format!(
+                            "  |  {}: {}",
+                            self.backend.label(),
+                            info.device_name
+                        ));
                     }
+                    ui.add_sized(
+                        [left_w, 16.0],
+                        egui::Label::new(RichText::new(&left_txt).color(ACCENT).small())
+                            .truncate()
+                            .halign(egui::Align::LEFT),
+                    )
+                    .on_hover_text(&left_txt);
 
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
@@ -975,7 +975,7 @@ impl eframe::App for GpuemsApp {
                                     .corner_radius(CornerRadius::ZERO)
                                     .inner_margin(Margin::symmetric(8, 3))
                                     .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             if accent_button(
                                                 ui,
                                                 "2D SLICE",

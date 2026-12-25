@@ -184,70 +184,90 @@ impl LuauEditor {
             self.commit_pending();
         }
 
-        // Pane header
+        // Pane header (two-row layout when variants exist so controls never overlap)
         Frame::new()
             .fill(BG)
             .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(CornerRadius::ZERO)
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("LUAU").color(ACCENT));
-                    let name = if self.dirty {
-                        format!("{}*", self.file_label)
-                    } else {
-                        self.file_label.clone()
-                    };
-                    ui.label(RichText::new(name).color(TEXT_MUTED));
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("LUAU").color(ACCENT));
+                        let name = if self.dirty {
+                            format!("{}*", self.file_label)
+                        } else {
+                            self.file_label.clone()
+                        };
+                        let right_reserve = 175.0;
+                        let name_w = (ui.available_width() - right_reserve).max(40.0);
+                        ui.add_sized(
+                            [name_w, 18.0],
+                            egui::Label::new(RichText::new(&name).color(TEXT_MUTED))
+                                .truncate()
+                                .halign(egui::Align::LEFT),
+                        )
+                        .on_hover_text(&name);
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if accent_button(ui, "COMPILE", true)
+                                .on_hover_text("Compile & Run (Ctrl+Enter)")
+                                .clicked()
+                            {
+                                trigger_reload = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.can_redo(),
+                                    egui::Button::new(RichText::new("REDO").small())
+                                        .corner_radius(CornerRadius::ZERO),
+                                )
+                                .on_hover_text("Redo (Ctrl+Shift+Z / Ctrl+Y)")
+                                .clicked()
+                            {
+                                self.redo();
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.can_undo(),
+                                    egui::Button::new(RichText::new("UNDO").small())
+                                        .corner_radius(CornerRadius::ZERO),
+                                )
+                                .on_hover_text("Undo (Ctrl+Z)")
+                                .clicked()
+                            {
+                                self.undo();
+                            }
+                        });
+                    });
 
                     if variants.len() > 1 {
-                        let cur_lbl = variants
-                            .get(active_variant)
-                            .map(|v| v.label.as_str())
-                            .unwrap_or("Variant");
-                        egui::ComboBox::from_id_salt("project_variant_combo")
-                            .selected_text(cur_lbl)
-                            .width(175.0)
-                            .show_ui(ui, |ui| {
-                                for (idx, v) in variants.iter().enumerate() {
-                                    let resp = ui.selectable_label(active_variant == idx, &v.label);
-                                    if !v.description.is_empty() {
-                                        resp.clone().on_hover_text(&v.description);
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("VARIANT").color(TEXT_MUTED).small());
+                            let cur_lbl = variants
+                                .get(active_variant)
+                                .map(|v| v.label.as_str())
+                                .unwrap_or("Variant");
+                            let combo_w = (ui.available_width() - 4.0).max(120.0);
+                            egui::ComboBox::from_id_salt("project_variant_combo")
+                                .selected_text(cur_lbl)
+                                .width(combo_w)
+                                .truncate()
+                                .show_ui(ui, |ui| {
+                                    for (idx, v) in variants.iter().enumerate() {
+                                        let resp =
+                                            ui.selectable_label(active_variant == idx, &v.label);
+                                        if !v.description.is_empty() {
+                                            resp.clone().on_hover_text(&v.description);
+                                        }
+                                        if resp.clicked() && idx != active_variant {
+                                            picked_variant = Some(idx);
+                                        }
                                     }
-                                    if resp.clicked() && idx != active_variant {
-                                        picked_variant = Some(idx);
-                                    }
-                                }
-                            });
+                                });
+                        });
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if accent_button(ui, "COMPILE [Ctrl+Enter]", true).clicked() {
-                            trigger_reload = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                self.can_redo(),
-                                egui::Button::new(RichText::new("REDO").small())
-                                    .corner_radius(CornerRadius::ZERO),
-                            )
-                            .on_hover_text("Redo (Ctrl+Shift+Z / Ctrl+Y)")
-                            .clicked()
-                        {
-                            self.redo();
-                        }
-                        if ui
-                            .add_enabled(
-                                self.can_undo(),
-                                egui::Button::new(RichText::new("UNDO").small())
-                                    .corner_radius(CornerRadius::ZERO),
-                            )
-                            .on_hover_text("Undo (Ctrl+Z)")
-                            .clicked()
-                        {
-                            self.undo();
-                        }
-                    });
                 });
             });
 

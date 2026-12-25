@@ -433,19 +433,13 @@ impl SchematicWorkspace {
                                     .color(OK)
                                     .small(),
                             );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if accent_button(ui, "COMPILE TO 3D EM ->", true).clicked() {
-                                        action = self.compile_action();
-                                    }
-                                    if accent_button(ui, "EXPORT .sNp", false).clicked() {
-                                        action = SchematicAction::ExportFastSnp(
-                                            self.fast_sparam.clone(),
-                                        );
-                                    }
-                                },
-                            );
+                            ui.separator();
+                            if accent_button(ui, "EXPORT .sNp", false).clicked() {
+                                action = SchematicAction::ExportFastSnp(self.fast_sparam.clone());
+                            }
+                            if accent_button(ui, "COMPILE -> 3D", true).clicked() {
+                                action = self.compile_action();
+                            }
                         });
                     });
 
@@ -817,14 +811,15 @@ impl SchematicWorkspace {
                 .show(ui, |ui| {
                     let comp = &mut self.schematic.components[idx];
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} ({})",
-                                comp.designator,
-                                comp.kind.short_type()
-                            ))
-                            .color(ACCENT),
-                        );
+                        let hdr = format!("{} ({})", comp.designator, comp.kind.short_type());
+                        let lbl_w = (ui.available_width() - 88.0).max(60.0);
+                        ui.add_sized(
+                            [lbl_w, 18.0],
+                            egui::Label::new(RichText::new(&hdr).color(ACCENT))
+                                .truncate()
+                                .halign(egui::Align::LEFT),
+                        )
+                        .on_hover_text(&hdr);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if accent_button(ui, "DEL", false).clicked() {
                                 delete_me = true;
@@ -1077,7 +1072,7 @@ impl SchematicWorkspace {
             .corner_radius(CornerRadius::ZERO)
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if accent_button(
                         ui,
                         "SCHEMATIC CANVAS",
