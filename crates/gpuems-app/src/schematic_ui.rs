@@ -31,6 +31,13 @@ enum DraggedPart {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanvasDrag {
+    None,
+    MoveComponent(u32),
+    WireFromPin { start: (i32, i32), flip_elbow: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaletteCategory {
     Microstrip,
     Antenna,
@@ -65,8 +72,10 @@ pub struct SchematicWorkspace {
     palette_cat: PaletteCategory,
     canvas_view: CanvasView,
     selected_id: Option<u32>,
+    selected_wire: Option<usize>,
     place_rot: i32,
     wire_start: Option<(i32, i32)>,
+    canvas_drag: CanvasDrag,
     dragging_part: Option<DraggedPart>,
     preview_part: Option<DraggedPart>,
     last_canvas_rect: Option<Rect>,
@@ -110,8 +119,10 @@ impl Default for SchematicWorkspace {
             palette_cat: PaletteCategory::Antenna,
             canvas_view: CanvasView::Schematic,
             selected_id: None,
+            selected_wire: None,
             place_rot: 0,
             wire_start: None,
+            canvas_drag: CanvasDrag::None,
             dragging_part: None,
             preview_part: None,
             last_canvas_rect: None,
@@ -313,6 +324,13 @@ impl SchematicWorkspace {
             self.schematic.components.retain(|c| c.id != sel);
             self.selected_id = None;
             self.dirty = true;
+        } else if let Some(w_idx) = self.selected_wire
+            && w_idx < self.schematic.wires.len()
+        {
+            self.push_undo();
+            self.schematic.wires.remove(w_idx);
+            self.selected_wire = None;
+            self.dirty = true;
         }
     }
 
@@ -326,7 +344,9 @@ impl SchematicWorkspace {
             wires: Vec::new(),
         };
         self.selected_id = None;
+        self.selected_wire = None;
         self.wire_start = None;
+        self.canvas_drag = CanvasDrag::None;
         self.dragging_part = None;
         self.dirty = true;
     }
@@ -334,7 +354,9 @@ impl SchematicWorkspace {
     pub fn load_schematic(&mut self, sch: Schematic) {
         self.schematic = sch;
         self.selected_id = None;
+        self.selected_wire = None;
         self.wire_start = None;
+        self.canvas_drag = CanvasDrag::None;
         self.dragging_part = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -384,7 +406,7 @@ impl SchematicWorkspace {
 
         // Keyboard shortcuts on schematic canvas (check Ctrl+Shift+Z / Ctrl+Y before Ctrl+Z)
         let wants_kb = ui.ctx().egui_wants_keyboard_input();
-        let (key_redo, key_undo, key_r, key_del, key_esc) = ui.input_mut(|i| {
+        let (key_redo, key_undo, key_r, key_del, key_esc, key_space) = ui.input_mut(|i| {
             let redo = !wants_kb
                 && (i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -397,12 +419,20 @@ impl SchematicWorkspace {
                 i.key_pressed(egui::Key::R) && !i.modifiers.command,
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
                 i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Space),
             )
         });
         if key_esc {
             self.tool = EditorTool::Select;
             self.wire_start = None;
+            self.canvas_drag = CanvasDrag::None;
             self.dragging_part = None;
+        }
+        if key_space
+            && !wants_kb
+            && let CanvasDrag::WireFromPin { flip_elbow, .. } = &mut self.canvas_drag
+        {
+            *flip_elbow = !*flip_elbow;
         }
         if key_redo {
             self.redo();
@@ -1287,102 +1317,204 @@ impl SchematicWorkspace {
             gy += stride;
         }
 
-        // Interaction: click to select or route wire (parts are placed via drag-and-drop from palette)
+        let pin_hit_r = (grid_px * 0.48).clamp(8.0, 15.0);
+        let ptr_pos = ui.input(|i| i.pointer.latest_pos());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let hovered_pin = ptr_pos
+            .filter(|pos| rect.contains(*pos))
+            .and_then(|pos| self.nearest_pin_screen(pos, g2s, pin_hit_r));
+        if hovered_pin.is_some() && self.dragging_part.is_none() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+
+        // Start Blender-style drag-to-wire from any pin socket, or drag component body directly
         if self.dragging_part.is_none()
+            && resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            if let Some(pin) = self.nearest_pin_screen(pos, g2s, pin_hit_r) {
+                self.canvas_drag = CanvasDrag::WireFromPin {
+                    start: pin,
+                    flip_elbow: false,
+                };
+                self.wire_start = None;
+                self.selected_wire = None;
+            } else if self.tool == EditorTool::Wire {
+                self.canvas_drag = CanvasDrag::WireFromPin {
+                    start: s2g(pos),
+                    flip_elbow: false,
+                };
+                self.wire_start = None;
+                self.selected_wire = None;
+            } else {
+                let (gx, gy) = s2g(pos);
+                let hit_comp = self
+                    .schematic
+                    .components
+                    .iter()
+                    .find(|c| (c.x - gx).abs() <= 2 && (c.y - gy).abs() <= 2)
+                    .map(|c| c.id);
+                if let Some(cid) = hit_comp {
+                    self.selected_id = Some(cid);
+                    self.selected_wire = None;
+                    self.canvas_drag = CanvasDrag::MoveComponent(cid);
+                }
+            }
+        }
+
+        // Active canvas drag update (move component OR drag-wire pin-to-pin)
+        if self.dragging_part.is_none() {
+            match self.canvas_drag {
+                CanvasDrag::MoveComponent(sel_id) => {
+                    if !primary_down {
+                        self.canvas_drag = CanvasDrag::None;
+                    } else if let Some(pos) = ptr_pos {
+                        let (gx, gy) = s2g(pos);
+                        let will_move = self
+                            .schematic
+                            .components
+                            .iter()
+                            .find(|c| c.id == sel_id)
+                            .is_some_and(|c| c.x != gx || c.y != gy);
+                        if will_move {
+                            let before_drag = self.snapshot();
+                            if let Some(c) = self
+                                .schematic
+                                .components
+                                .iter_mut()
+                                .find(|c| c.id == sel_id)
+                            {
+                                c.x = gx;
+                                c.y = gy;
+                                self.dirty = true;
+                            }
+                            self.record_continuous_edit(before_drag);
+                        }
+                    }
+                }
+                CanvasDrag::WireFromPin { start, flip_elbow } => {
+                    if !primary_down {
+                        if let Some(pos) = ptr_pos
+                            && rect.contains(pos)
+                        {
+                            let end = self
+                                .nearest_pin_screen(pos, g2s, pin_hit_r * 1.35)
+                                .filter(|&p_end| p_end != start)
+                                .unwrap_or_else(|| s2g(pos));
+                            self.add_orthogonal_wire(start, end, flip_elbow);
+                        }
+                        self.canvas_drag = CanvasDrag::None;
+                    }
+                }
+                CanvasDrag::None => {}
+            }
+        }
+
+        // Click interaction: select component/wire, or click-to-wire fallback in Wire mode
+        if self.dragging_part.is_none()
+            && self.canvas_drag == CanvasDrag::None
             && resp.clicked_by(egui::PointerButton::Primary)
             && let Some(pos) = resp.interact_pointer_pos()
         {
             let (gx, gy) = s2g(pos);
             match self.tool {
                 EditorTool::Select => {
-                    let hit = self
+                    let hit_comp = self
                         .schematic
                         .components
                         .iter()
                         .find(|c| (c.x - gx).abs() <= 2 && (c.y - gy).abs() <= 2)
                         .map(|c| c.id);
-                    self.selected_id = hit;
+                    if let Some(cid) = hit_comp {
+                        self.selected_id = Some(cid);
+                        self.selected_wire = None;
+                    } else if let Some(w_idx) = self.hit_wire_segment(pos, g2s, 7.0) {
+                        self.selected_id = None;
+                        self.selected_wire = Some(w_idx);
+                    } else {
+                        self.selected_id = None;
+                        self.selected_wire = None;
+                    }
                 }
                 EditorTool::Wire => {
-                    if let Some((x1, y1)) = self.wire_start.take() {
-                        if x1 != gx || y1 != gy {
-                            self.push_undo();
-                            if x1 != gx && y1 != gy {
-                                self.schematic.wires.push(Wire {
-                                    x1,
-                                    y1,
-                                    x2: gx,
-                                    y2: y1,
-                                });
-                                self.schematic.wires.push(Wire {
-                                    x1: gx,
-                                    y1,
-                                    x2: gx,
-                                    y2: gy,
-                                });
-                            } else {
-                                self.schematic.wires.push(Wire {
-                                    x1,
-                                    y1,
-                                    x2: gx,
-                                    y2: gy,
-                                });
-                            }
-                            self.dirty = true;
-                        }
+                    let target = self
+                        .nearest_pin_screen(pos, g2s, pin_hit_r * 1.2)
+                        .unwrap_or((gx, gy));
+                    if let Some(start) = self.wire_start.take() {
+                        self.add_orthogonal_wire(start, target, false);
                     } else {
-                        self.wire_start = Some((gx, gy));
+                        self.wire_start = Some(target);
                     }
                 }
             }
         }
 
-        // Drag selected component in Select mode
+        // Right-click a wire segment to delete it quickly (undoable)
         if self.dragging_part.is_none()
-            && self.tool == EditorTool::Select
-            && resp.dragged_by(egui::PointerButton::Primary)
-            && let (Some(sel_id), Some(pos)) = (self.selected_id, resp.interact_pointer_pos())
+            && resp.clicked_by(egui::PointerButton::Secondary)
+            && let Some(pos) = resp.interact_pointer_pos()
+            && let Some(w_idx) = self.hit_wire_segment(pos, g2s, 8.0)
         {
-            let (gx, gy) = s2g(pos);
-            let will_move = self
-                .schematic
-                .components
-                .iter()
-                .find(|c| c.id == sel_id)
-                .is_some_and(|c| c.x != gx || c.y != gy);
-            if will_move {
-                let before_drag = self.snapshot();
-                if let Some(c) = self
-                    .schematic
-                    .components
-                    .iter_mut()
-                    .find(|c| c.id == sel_id)
-                {
-                    c.x = gx;
-                    c.y = gy;
-                    self.dirty = true;
-                }
-                self.record_continuous_edit(before_drag);
-            }
+            self.push_undo();
+            self.schematic.wires.remove(w_idx);
+            self.selected_wire = None;
+            self.dirty = true;
         }
 
         // Draw wires
-        let wire_stroke = Stroke::new(2.0, OK);
-        for w in &self.schematic.wires {
-            p.line_segment([g2s(w.x1, w.y1), g2s(w.x2, w.y2)], wire_stroke);
+        for (wi, w) in self.schematic.wires.iter().enumerate() {
+            let is_sel = self.selected_wire == Some(wi);
+            let col = if is_sel { ACCENT } else { OK };
+            let width = if is_sel { 2.8 } else { 2.0 };
+            p.line_segment([g2s(w.x1, w.y1), g2s(w.x2, w.y2)], Stroke::new(width, col));
         }
 
-        // Live wire preview
-        if let (EditorTool::Wire, Some((x1, y1)), Some(hp)) =
-            (&self.tool, self.wire_start, resp.hover_pos())
+        // Live wire preview (either click-mode or Blender-style drag-from-pin)
+        let active_wire_preview = match self.canvas_drag {
+            CanvasDrag::WireFromPin { start, flip_elbow } => Some((start, flip_elbow)),
+            _ => match (&self.tool, self.wire_start) {
+                (EditorTool::Wire, Some(start)) => Some((start, false)),
+                _ => None,
+            },
+        };
+        let mut snap_target_pin: Option<(i32, i32)> = None;
+        if let (Some((start, flip_elbow)), Some(hp)) = (active_wire_preview, ptr_pos)
+            && rect.contains(hp)
         {
-            let (gx, gy) = s2g(hp);
-            let s = Stroke::new(1.5, ACCENT);
-            p.line_segment([g2s(x1, y1), g2s(gx, y1)], s);
-            p.line_segment([g2s(gx, y1), g2s(gx, gy)], s);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            let snapped = self
+                .nearest_pin_screen(hp, g2s, pin_hit_r * 1.35)
+                .filter(|&p_end| p_end != start);
+            snap_target_pin = snapped;
+            let end = snapped.unwrap_or_else(|| s2g(hp));
+            let wire_col = if snapped.is_some() { OK } else { ACCENT };
+            let s = Stroke::new(2.2, wire_col);
+            let elbow = if flip_elbow {
+                (start.0, end.1)
+            } else {
+                (end.0, start.1)
+            };
+            p.line_segment([g2s(start.0, start.1), g2s(elbow.0, elbow.1)], s);
+            p.line_segment([g2s(elbow.0, elbow.1), g2s(end.0, end.1)], s);
+            // Highlight start socket
+            p.rect_stroke(
+                Rect::from_center_size(g2s(start.0, start.1), Vec2::splat(10.0)),
+                CornerRadius::ZERO,
+                Stroke::new(1.5, ACCENT),
+                egui::StrokeKind::Outside,
+            );
+            // Magnetic lock-on ring on target socket
+            if let Some(tp) = snapped {
+                p.rect_stroke(
+                    Rect::from_center_size(g2s(tp.0, tp.1), Vec2::splat(13.0)),
+                    CornerRadius::ZERO,
+                    Stroke::new(1.8, OK),
+                    egui::StrokeKind::Outside,
+                );
+            }
         }
 
-        // Draw schematic components with crisp vector symbols
+        // Draw schematic components with crisp vector symbols and interactive pin sockets
         for comp in &self.schematic.components {
             let selected = self.selected_id == Some(comp.id);
             let center = g2s(comp.x, comp.y);
@@ -1397,7 +1529,29 @@ impl SchematicWorkspace {
             for &(px, py) in &pins {
                 let p_scr = g2s(px, py);
                 p.line_segment([center, p_scr], Stroke::new(1.5, TEXT_MUTED));
-                p.circle_filled(p_scr, 3.2, ACCENT);
+                let is_snap = snap_target_pin == Some((px, py));
+                let is_hov = hovered_pin == Some((px, py));
+                let sock_sz = if is_snap || is_hov { 9.0 } else { 6.5 };
+                let sock_col = if is_snap {
+                    OK
+                } else if is_hov {
+                    Color32::from_rgb(0xff, 0xd8, 0x99)
+                } else {
+                    ACCENT
+                };
+                p.rect_filled(
+                    Rect::from_center_size(p_scr, Vec2::splat(sock_sz)),
+                    CornerRadius::ZERO,
+                    sock_col,
+                );
+                if is_hov || is_snap {
+                    p.rect_stroke(
+                        Rect::from_center_size(p_scr, Vec2::splat(sock_sz + 3.0)),
+                        CornerRadius::ZERO,
+                        Stroke::new(1.2, sock_col),
+                        egui::StrokeKind::Outside,
+                    );
+                }
             }
 
             let half = Vec2::new(self.grid_px * 1.45, self.grid_px * 1.05);
@@ -1546,10 +1700,95 @@ impl SchematicWorkspace {
         p.text(
             rect.left_bottom() + Vec2::new(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
-            "DRAG PART FROM PALETTE TO PLACE | LMB: SELECT/WIRE | R: ROTATE | DEL: DELETE | CTRL+Z/SHIFT+Z: UNDO/REDO | RMB: PAN",
+            "DRAG PIN -> PIN: WIRE (SPACE: FLIP) | DRAG PART FROM PALETTE | RMB WIRE: DEL | R: ROTATE | RMB DRAG: PAN",
             egui::FontId::monospace(10.0),
             TEXT_MUTED,
         );
+    }
+
+    fn nearest_pin_screen(
+        &self,
+        pos: Pos2,
+        g2s: impl Fn(i32, i32) -> Pos2,
+        hit_r: f32,
+    ) -> Option<(i32, i32)> {
+        let mut best: Option<((i32, i32), f32)> = None;
+        for comp in &self.schematic.components {
+            for pin in comp.pin_positions_with_lib(&self.part_lib) {
+                let d = g2s(pin.0, pin.1).distance(pos);
+                if d <= hit_r && best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((pin, d));
+                }
+            }
+        }
+        best.map(|(p, _)| p)
+    }
+
+    fn hit_wire_segment(
+        &self,
+        pos: Pos2,
+        g2s: impl Fn(i32, i32) -> Pos2,
+        tol_px: f32,
+    ) -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        for (idx, w) in self.schematic.wires.iter().enumerate() {
+            let a = g2s(w.x1, w.y1);
+            let b = g2s(w.x2, w.y2);
+            let d = point_to_segment_dist(pos, a, b);
+            if d <= tol_px && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((idx, d));
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
+    fn add_orthogonal_wire(&mut self, start: (i32, i32), end: (i32, i32), flip_elbow: bool) {
+        if start == end {
+            return;
+        }
+        let candidates: Vec<Wire> = if start.0 != end.0 && start.1 != end.1 {
+            let elbow = if flip_elbow {
+                (start.0, end.1)
+            } else {
+                (end.0, start.1)
+            };
+            vec![
+                Wire {
+                    x1: start.0,
+                    y1: start.1,
+                    x2: elbow.0,
+                    y2: elbow.1,
+                },
+                Wire {
+                    x1: elbow.0,
+                    y1: elbow.1,
+                    x2: end.0,
+                    y2: end.1,
+                },
+            ]
+        } else {
+            vec![Wire {
+                x1: start.0,
+                y1: start.1,
+                x2: end.0,
+                y2: end.1,
+            }]
+        };
+        let new_segs: Vec<Wire> = candidates
+            .into_iter()
+            .filter(|nw| {
+                !self.schematic.wires.iter().any(|ew| {
+                    (ew.x1 == nw.x1 && ew.y1 == nw.y1 && ew.x2 == nw.x2 && ew.y2 == nw.y2)
+                        || (ew.x1 == nw.x2 && ew.y1 == nw.y2 && ew.x2 == nw.x1 && ew.y2 == nw.y1)
+                })
+            })
+            .collect();
+        if new_segs.is_empty() {
+            return;
+        }
+        self.push_undo();
+        self.schematic.wires.extend(new_segs);
+        self.dirty = true;
     }
 
     fn build_part_preview_inst(
@@ -1861,6 +2100,16 @@ fn drag_f64(
     changed
 }
 
+fn point_to_segment_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_sq();
+    if len2 <= 1e-6 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1906,5 +2155,20 @@ mod tests {
         assert_eq!(ws.selected_id, Some(placed.id));
         assert!(ws.undo());
         assert_eq!(ws.schematic.components.len(), 1);
+
+        // Blender-style pin-to-pin orthogonal wiring, duplicate suppression, and wire delete/undo
+        ws.add_orthogonal_wire((0, 0), (4, 2), false);
+        assert_eq!(ws.schematic.wires.len(), 2);
+        assert_eq!((ws.schematic.wires[0].x2, ws.schematic.wires[0].y2), (4, 0));
+        // Re-adding exact same wire is a no-op
+        ws.add_orthogonal_wire((0, 0), (4, 2), false);
+        assert_eq!(ws.schematic.wires.len(), 2);
+        // Select and delete one wire segment, then undo
+        ws.selected_id = None;
+        ws.selected_wire = Some(0);
+        ws.delete_selected();
+        assert_eq!(ws.schematic.wires.len(), 1);
+        assert!(ws.undo());
+        assert_eq!(ws.schematic.wires.len(), 2);
     }
 }

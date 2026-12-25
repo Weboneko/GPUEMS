@@ -53,6 +53,7 @@ pub struct EvoWorkspace {
     hall_of_fame: Vec<CandidateRecord>,
     all_records: Vec<CandidateRecord>,
     selected_id: Option<usize>,
+    auto_follow_best: bool,
     cached_results: HashMap<usize, (Option<SParamMatrix>, Option<FarFieldPattern>)>,
 
     inspector_tab: EvoInspectorTab,
@@ -76,6 +77,7 @@ impl EvoWorkspace {
             hall_of_fame: Vec::new(),
             all_records: Vec::new(),
             selected_id: None,
+            auto_follow_best: true,
             cached_results: HashMap::new(),
             inspector_tab: EvoInspectorTab::Convergence,
             plot_view: SParamPlotView::default(),
@@ -143,20 +145,13 @@ impl EvoWorkspace {
                     sparam,
                     farfield,
                 } => {
-                    let id = record.id;
-                    self.cached_results.insert(id, (sparam, farfield));
-                    update_hall_of_fame(&mut self.hall_of_fame, (*record).clone(), 8);
-                    self.all_records.push(*record);
-                    if self.all_records.len() > 256 {
-                        self.all_records.remove(0);
-                    }
-                    if self.selected_id.is_none() {
-                        self.selected_id = self.hall_of_fame.first().map(|r| r.id);
-                    }
+                    self.ingest_candidate(*record, sparam, farfield);
                 }
                 EvoEvent::GenerationComplete { stats } => {
                     self.history.push(stats);
-                    if let Some(best) = self.hall_of_fame.first() {
+                    if self.auto_follow_best
+                        && let Some(best) = self.hall_of_fame.first()
+                    {
                         self.selected_id = Some(best.id);
                     }
                 }
@@ -175,7 +170,11 @@ impl EvoWorkspace {
                     }
                     self.hall_of_fame
                         .sort_by(|a, b| b.metrics.fitness.total_cmp(&a.metrics.fitness));
-                    self.selected_id = Some(id);
+                    if self.auto_follow_best {
+                        self.selected_id = self.hall_of_fame.first().map(|r| r.id);
+                    } else {
+                        self.selected_id = Some(id);
+                    }
                     self.status_line = format!(
                         "Fine-verified #{id}: S11={:.2} dB | Gain={:.2} dBi",
                         record.metrics.worst_inband_s11_db, record.metrics.target_dbi
@@ -228,6 +227,7 @@ impl EvoWorkspace {
         self.all_records.clear();
         self.cached_results.clear();
         self.selected_id = None;
+        self.auto_follow_best = true;
         self.status_line = "Starting evolution...".into();
         let ckpt_path = project_dir.map(|d| d.join("evo_checkpoint.json"));
         self.worker.send(EvoCmd::StartFresh {
@@ -271,6 +271,7 @@ impl EvoWorkspace {
                 self.config = ckpt.config.clone();
                 self.history = ckpt.history.clone();
                 self.hall_of_fame = ckpt.hall_of_fame.clone();
+                self.auto_follow_best = true;
                 self.selected_id = self.hall_of_fame.first().map(|r| r.id);
                 self.running = true;
                 self.paused = false;
@@ -675,6 +676,19 @@ impl EvoWorkspace {
                                 .small(),
                         );
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if accent_button(ui, "AUTO-TARGET #1", self.auto_follow_best)
+                            .on_hover_text(
+                                "Automatically keep inspector locked onto the #1 best design",
+                            )
+                            .clicked()
+                        {
+                            self.auto_follow_best = !self.auto_follow_best;
+                            if self.auto_follow_best {
+                                self.selected_id = self.hall_of_fame.first().map(|r| r.id);
+                            }
+                        }
+                    });
                 });
                 ui.add_space(4.0);
                 if self.hall_of_fame.is_empty() {
@@ -692,7 +706,7 @@ impl EvoWorkspace {
                                 for (rank, rec) in hof_clone.iter().take(6).enumerate() {
                                     let selected = self.selected_id == Some(rec.id);
                                     if paint_hof_card(ui, rank + 1, rec, selected).clicked() {
-                                        self.selected_id = Some(rec.id);
+                                        self.select_candidate(rec.id);
                                     }
                                 }
                             });
@@ -956,6 +970,7 @@ impl EvoWorkspace {
                 egui::ScrollArea::vertical()
                     .id_salt("evo_table_scroll")
                     .show(ui, |ui| {
+                        let mut picked = None;
                         for rec in self.all_records.iter().rev() {
                             let sel = self.selected_id == Some(rec.id);
                             let tag = if rec.fine_verified { "FINE" } else { "CRSE" };
@@ -976,11 +991,38 @@ impl EvoWorkspace {
                                 .selectable_label(sel, RichText::new(line).small())
                                 .clicked()
                             {
-                                self.selected_id = Some(rec.id);
+                                picked = Some(rec.id);
                             }
+                        }
+                        if let Some(id) = picked {
+                            self.select_candidate(id);
                         }
                     });
             });
+    }
+
+    fn ingest_candidate(
+        &mut self,
+        record: CandidateRecord,
+        sparam: Option<SParamMatrix>,
+        farfield: Option<FarFieldPattern>,
+    ) {
+        let id = record.id;
+        self.cached_results.insert(id, (sparam, farfield));
+        update_hall_of_fame(&mut self.hall_of_fame, record.clone(), 8);
+        self.all_records.push(record);
+        if self.all_records.len() > 256 {
+            self.all_records.remove(0);
+        }
+        if self.auto_follow_best || self.selected_id.is_none() {
+            self.selected_id = self.hall_of_fame.first().map(|r| r.id);
+        }
+    }
+
+    fn select_candidate(&mut self, id: usize) {
+        self.selected_id = Some(id);
+        // Selecting #1 keeps/re-enables auto-follow; selecting another pauses it for manual inspection
+        self.auto_follow_best = self.hall_of_fame.first().is_some_and(|best| best.id == id);
     }
 }
 
@@ -1101,4 +1143,59 @@ fn hash_str(s: &str) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpuems_evo::CandidateMetrics;
+
+    fn mock_rec(id: usize, fitness: f64) -> CandidateRecord {
+        CandidateRecord {
+            id,
+            generation: 0,
+            candidate_idx: id,
+            metrics: CandidateMetrics {
+                fitness,
+                ..CandidateMetrics::default()
+            },
+            fine_verified: false,
+            params: HashMap::new(),
+            pixel_genome: None,
+            luau_source: String::new(),
+            copper_rects: Vec::new(),
+            board_bounds: [-10.0, -10.0, 10.0, 10.0],
+        }
+    }
+
+    #[test]
+    fn hof_auto_targets_best_design_until_user_inspects_other() {
+        let mut ws = EvoWorkspace::new(egui::Context::default());
+        ws.ingest_candidate(mock_rec(1, 5.0), None, None);
+        assert_eq!(ws.selected_id, Some(1));
+        assert!(ws.auto_follow_best);
+
+        // Better candidate arrives -> immediately auto-targets #2
+        ws.ingest_candidate(mock_rec(2, 12.5), None, None);
+        assert_eq!(ws.selected_id, Some(2));
+
+        // Worse candidate arrives -> stays locked onto best (#2)
+        ws.ingest_candidate(mock_rec(3, 8.0), None, None);
+        assert_eq!(ws.selected_id, Some(2));
+
+        // User clicks non-#1 candidate (#3) -> pauses auto-follow
+        ws.select_candidate(3);
+        assert!(!ws.auto_follow_best);
+        assert_eq!(ws.selected_id, Some(3));
+
+        // New #1 champion (#4) arrives -> respects user inspection of #3
+        ws.ingest_candidate(mock_rec(4, 20.0), None, None);
+        assert_eq!(ws.selected_id, Some(3));
+
+        // Clicking #1 (#4) re-enables auto-follow
+        ws.select_candidate(4);
+        assert!(ws.auto_follow_best);
+        ws.ingest_candidate(mock_rec(5, 25.0), None, None);
+        assert_eq!(ws.selected_id, Some(5));
+    }
 }
