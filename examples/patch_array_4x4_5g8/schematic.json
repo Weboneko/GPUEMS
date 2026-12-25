@@ -1,0 +1,67 @@
+{
+  "name": "5.8 GHz Matched Teflon Patch",
+  "substrate": {
+    "name": "Teflon 0.76mm",
+    "eps_r": 3.0,
+    "h_mm": 0.76,
+    "t_um": 35.0,
+    "tan_d": 0.0018,
+    "rho": 1.72e-8
+  },
+  "sweep": {
+    "f_start_ghz": 4.8,
+    "f_stop_ghz": 6.8,
+    "num_points": 241,
+    "f0_ghz": 5.8
+  },
+  "components": [
+    {
+      "id": 1,
+      "designator": "P1",
+      "x": -8,
+      "y": 0,
+      "rot_deg": 0,
+      "kind": {
+        "kind": "port",
+        "port_num": 1,
+        "z0": 50.0,
+        "excite": true
+      }
+    },
+    {
+      "id": 2,
+      "designator": "QW1",
+      "x": -4,
+      "y": 0,
+      "rot_deg": 0,
+      "kind": {
+        "kind": "mlin",
+        "w_mm": 1.063,
+        "l_mm": 8.47
+      }
+    },
+    {
+      "id": 3,
+      "designator": "ANT1",
+      "x": 2,
+      "y": 0,
+      "rot_deg": 0,
+      "kind": {
+        "kind": "custom_part",
+        "part_id": "patch_5g8_teflon",
+        "params": {
+          "feed_l_mm": 3.0,
+          "feed_w_mm": 0.51,
+          "gap_mm": 0.5,
+          "inset_mm": 4.2,
+          "patch_l_mm": 14.64,
+          "patch_w_mm": 18.27
+        }
+      }
+    }
+  ],
+  "wires": [
+    { "x1": -8, "y1": 0, "x2": -6, "y2": 0 },
+    { "x1": -2, "y1": 0, "x2": 0, "y2": 0 }
+  ]
+}

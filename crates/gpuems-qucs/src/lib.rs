@@ -183,4 +183,26 @@ mod tests {
         let compiled = CompiledScene::compile(&eval.scene).unwrap();
         assert!(compiled.dt > 0.0);
     }
+
+    #[test]
+    fn example_project_schematics_parse_and_simulate() {
+        let s1: Schematic = serde_json::from_str(include_str!(
+            "../../../examples/manager_tree_5g8/schematic.json"
+        ))
+        .expect("manager_tree schematic.json must parse");
+        assert_eq!(s1.substrate.eps_r, 3.0);
+
+        let s2: Schematic = serde_json::from_str(include_str!(
+            "../../../examples/patch_array_4x4_5g8/schematic.json"
+        ))
+        .expect("patch_array_4x4 schematic.json must parse");
+        let mut lib = PartLibrary::default();
+        let def: PartDefinition = serde_json::from_str(include_str!(
+            "../../../examples/patch_array_4x4_5g8/parts/patch_5g8_teflon.part.json"
+        ))
+        .unwrap();
+        lib.insert(def);
+        let mat = simulate_fast_with_parts(&s2, &lib);
+        assert_eq!(mat.num_ports, 1);
+    }
 }

@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "patch_5g8_teflon",
+  "name": "5.8 GHz Inset Patch",
+  "category": "antenna",
+  "description": "0.76 mm Teflon (er=3.0) inset-fed rectangular patch (18.27 x 14.64 mm, 4.20 mm inset, 100 Ohm feed).",
+  "designator_prefix": "ANT",
+  "params": {
+    "patch_w_mm": { "default": 18.27, "min": 4.0, "max": 80.0, "step": 0.05, "unit": "mm" },
+    "patch_l_mm": { "default": 14.64, "min": 4.0, "max": 80.0, "step": 0.05, "unit": "mm" },
+    "inset_mm":   { "default": 4.20,  "min": 0.0, "max": 10.0, "step": 0.05, "unit": "mm" },
+    "gap_mm":     { "default": 0.50,  "min": 0.1, "max": 3.0,  "step": 0.02, "unit": "mm" },
+    "feed_w_mm":  { "default": 0.51,  "min": 0.1, "max": 5.0,  "step": 0.02, "unit": "mm" },
+    "feed_l_mm":  { "default": 3.00,  "min": 0.2, "max": 20.0, "step": 0.05, "unit": "mm" }
+  },
+  "pins": [
+    { "name": "feed", "grid_dx": -2, "grid_dy": 0, "phys_x": "-feed_l_mm", "phys_y": "0" }
+  ],
+  "geometry": [
+    { "kind": "copper_rect", "x0": "-feed_l_mm", "y0": "-0.5*feed_w_mm", "x1": "inset_mm", "y1": "0.5*feed_w_mm" },
+    { "kind": "copper_rect", "x0": "0", "y0": "-0.5*patch_w_mm", "x1": "patch_l_mm", "y1": "-0.5*feed_w_mm - gap_mm" },
+    { "kind": "copper_rect", "x0": "0", "y0": "0.5*feed_w_mm + gap_mm", "x1": "patch_l_mm", "y1": "0.5*patch_w_mm" },
+    { "kind": "copper_rect", "x0": "inset_mm", "y0": "-0.5*patch_w_mm", "x1": "patch_l_mm", "y1": "0.5*patch_w_mm" }
+  ],
+  "analytical_model": {
+    "kind": "patch_cavity",
+    "w_expr": "patch_w_mm",
+    "l_expr": "patch_l_mm",
+    "inset_expr": "inset_mm"
+  }
+}

@@ -1,0 +1,330 @@
+-- 5.8 GHz 4x4 Back-to-Back Stacked Microstrip Patch Array (Mas Full Antenna)
+-- Combines the Mas 0.76 mm Teflon manager-tree corporate feed (bottom, z = -h)
+-- with 16 co-polarized 18.27 x 14.64 mm radiating patches (top, z = +h),
+-- coupled through 16 vertical probe vias passing through ground-plane antipads at z = 0.
+--
+-- Modes: "phase-trim" (final 125-seg new5), "2d-taper", "row-taper", "uniform"
+local MODE: string = "phase-trim"
+
+-- Mesh resolution [mm]:
+--   0.40 mm -> fast full-array GPU sweep (~4-6M cells)
+--   0.25 mm -> fine production mesh (~12M cells)
+local FEATURE_MM: number = 0.40
+
+local F0: number = 5.8e9
+local EPS_R: number = 3.0
+local TAN_D: number = 0.0018
+local H_MM: number = 0.76
+local OVERLAP_MM: number = 0.05
+
+-- 0.76 mm Teflon synthesized patch geometry (from Mas/ToolKit/README.md)
+local PATCH_W: number = 18.27       -- non-radiating width along X [mm]
+local PATCH_L: number = 14.64       -- resonant length along Y [mm]
+local PATCH_INSET: number = 4.20    -- 100 Ohm feed distance from radiating edge [mm]
+local PROBE_Y_OFF: number = 0.5 * PATCH_L - PATCH_INSET -- +3.12 mm from patch center
+local VIA_R: number = 0.25          -- probe via radius [mm]
+local ANTIPAD_HALF: number = 0.75   -- ground clearance half-width [mm]
+
+-- Board & 4x4 array lattice (25.844177 mm = 0.5 lambda0 spacing at 5.8 GHz)
+local BOARD = {
+    x_min = -54.0,
+    x_max =  54.0,
+    y_min = -42.0,
+    y_max =  68.5,
+}
+local PAD_ROWS = { -23.966266120689653, 1.877911293103449, 27.722088706896553, 53.566266120689654 }
+local PAD_COLS = { -38.76626612068965, -12.922088706896552, 12.922088706896552, 38.76626612068965 }
+
+-- Manager-tree feed line widths and quarter-wave lengths (0.76 mm Teflon, er = 3.0)
+local W50  = 1.9131233278621862
+local W70  = 1.0628926418784679
+local W100 = 0.5097134133751925
+local Q50  = 8.298015451394285
+local Q70  = 8.470433872116569
+local W82  = 0.780187953116136
+local W126 = 0.270753976566275
+local W91  = 0.6366
+local W112 = 0.3781
+local Q91  = 8.596
+local Q112 = 8.820
+
+local SPINE_Y = 5.25
+local SPINE_TRIM = -2.0
+local TRUNK_X = 25.844177413793103
+local TRUNK_DELAY = 19.1
+local RISER_OFFSET = 2.85
+local TOP_Y = 0.5 * (PAD_ROWS[3] + PAD_ROWS[4])
+local BOTTOM_Y = 0.5 * (PAD_ROWS[1] + PAD_ROWS[2])
+local Y_UP = SPINE_Y - 0.5 * W70 + 0.5 * W100
+local Y_LOW = 3.5
+local X_SPINE_END = TRUNK_X - (Q70 + SPINE_TRIM)
+
+local NEW5_HEIGHTS = {
+    -0.40, -0.40, -0.40, -0.40,
+    -2.23,  1.43,  1.43, -2.23,
+     2.00,  2.00,  2.00,  2.00,
+     1.52,  1.52,  1.52,  1.52,
+}
+
+local use_heights = (MODE == "phase-trim")
+local row_taper = (MODE == "row-taper" or MODE == "2d-taper")
+local col_taper = (MODE == "2d-taper")
+
+local function round9(v: number): number
+    return math.floor(v * 1e9 + 0.5) / 1e9
+end
+
+local segments = {}
+local seen = {}
+
+local function add_seg(x0: number, y0: number, x1: number, y1: number, w: number, role: string)
+    local rx0, ry0 = round9(x0), round9(y0)
+    local rx1, ry1 = round9(x1), round9(y1)
+    local rw = round9(w)
+    local key = string.format("%.9f,%.9f,%.9f,%.9f,%.9f,%s", rx0, ry0, rx1, ry1, rw, role)
+    if not seen[key] then
+        seen[key] = true
+        table.insert(segments, { x0 = rx0, y0 = ry0, x1 = rx1, y1 = ry1, w = rw, role = role })
+    end
+end
+
+local function add_riser(x_riser: number, y_branch: number, y_pad: number, row: number)
+    if not row_taper then
+        add_seg(x_riser, y_branch, x_riser, y_pad, W100, "riser")
+        return
+    end
+    local outer = (row == 1 or row == 4)
+    local w_branch = outer and W126 or W82
+    local w_xf = outer and W112 or W91
+    local q_xf = outer and Q112 or Q91
+    local dir = (y_pad > y_branch) and 1.0 or -1.0
+    local y1 = y_branch + dir * 0.5
+    local y2 = y1 + dir * q_xf
+    add_seg(x_riser, y_branch, x_riser, y1, w_branch, "riser_taper_stub")
+    add_seg(x_riser, y1, x_riser, y2, w_xf, "riser_transformer")
+    add_seg(x_riser, y2, x_riser, y_pad, W100, "riser")
+end
+
+local function add_pad_run(x_riser: number, x_pad: number, y: number, h: number)
+    if math.abs(h) < 1e-9 then
+        add_seg(x_riser, y, x_pad, y, W100, "pad_run")
+        return
+    end
+    local dir = (x_pad > x_riser) and 1.0 or -1.0
+    local x_a = x_riser + dir * 1.6
+    local x_b = x_pad - dir * 1.6
+    local y_arm = y + h
+    add_seg(x_riser, y, x_a, y, W100, "pad_run")
+    add_seg(x_a, y, x_a, y_arm, W100, "pad_run_delay")
+    add_seg(x_a, y_arm, x_b, y_arm, W100, "pad_run_delay")
+    add_seg(x_b, y_arm, x_b, y, W100, "pad_run_delay")
+    add_seg(x_b, y, x_pad, y, W100, "pad_run")
+end
+
+-- Build Mas 1-to-16 corporate feed network
+for row = 1, 4 do
+    for col = 1, 4 do
+        local sign = (col <= 2) and -1.0 or 1.0
+        local side_x = sign * TRUNK_X
+        add_seg(0.0, 0.0, 0.0, SPINE_Y, W50, "input")
+        add_seg(0.0, SPINE_Y, sign * X_SPINE_END, SPINE_Y, W100, "spine")
+        add_seg(sign * X_SPINE_END, SPINE_Y, side_x, SPINE_Y, W70, "spine_transformer")
+
+        local w_tt = col_taper and W70 or W50
+        local q_tt = col_taper and Q70 or Q50
+        local y_branch: number
+        if row <= 2 then
+            add_seg(side_x, SPINE_Y, side_x, Y_UP, W100, "trunk")
+            local x_out = sign * (TRUNK_X + 0.5 * TRUNK_DELAY)
+            add_seg(side_x, Y_UP, x_out, Y_UP, W100, "trunk_delay")
+            add_seg(x_out, Y_UP, x_out, Y_LOW, W100, "trunk_delay")
+            add_seg(x_out, Y_LOW, side_x, Y_LOW, W100, "trunk_delay")
+            add_seg(side_x, Y_LOW, side_x, BOTTOM_Y + q_tt, W100, "trunk")
+            add_seg(side_x, BOTTOM_Y + q_tt, side_x, BOTTOM_Y, w_tt, "trunk_transformer")
+            y_branch = BOTTOM_Y
+        else
+            add_seg(side_x, SPINE_Y, side_x, TOP_Y - q_tt, W100, "trunk")
+            add_seg(side_x, TOP_Y - q_tt, side_x, TOP_Y, w_tt, "trunk_transformer")
+            y_branch = TOP_Y
+        end
+
+        local outer_col = (col == 1 or col == 4)
+        local x_riser = sign * (TRUNK_X + (outer_col and RISER_OFFSET or -RISER_OFFSET))
+        local w_branch = col_taper and (outer_col and W126 or W82) or W50
+        add_seg(side_x, y_branch, x_riser, y_branch, w_branch, "branch")
+
+        local y_pad = PAD_ROWS[row]
+        local x_pad = PAD_COLS[col]
+        add_riser(x_riser, y_branch, y_pad, row)
+        local h_trim = use_heights and NEW5_HEIGHTS[(row - 1) * 4 + col] or 0.0
+        add_pad_run(x_riser, x_pad, y_pad, h_trim)
+    end
+end
+
+-- Graded mesh generator
+local function merge_sorted(vals: { number }, tol: number): { number }
+    table.sort(vals)
+    local out = {}
+    for _, v in ipairs(vals) do
+        if #out == 0 or (v - out[#out]) > tol then
+            table.insert(out, v)
+        end
+    end
+    return out
+end
+
+local function refine_axis(critical: { number }, feature_step: number, max_step: number): { number }
+    local values = merge_sorted(critical, math.max(0.14, feature_step * 0.45))
+    local out = { values[1] }
+    for idx = 1, #values - 1 do
+        local a, b = values[idx], values[idx + 1]
+        local span = b - a
+        if span > 1e-6 then
+            local step_use = (span <= 3.0) and feature_step or max_step
+            local n = math.max(1, math.ceil(span / step_use - 1e-9))
+            for k = 1, n do
+                table.insert(out, a + span * k / n)
+            end
+        end
+    end
+    return out
+end
+
+local air_mm = 16.0 -- ~0.31 lambda0 at 5.8 GHz
+local max_xy = math.max(1.2, FEATURE_MM * 3.0)
+
+local x_crit = { BOARD.x_min - air_mm, BOARD.x_min, 0.0, BOARD.x_max, BOARD.x_max + air_mm }
+local y_crit = { BOARD.y_min - air_mm, BOARD.y_min, 0.5, BOARD.y_max, BOARD.y_max + air_mm }
+
+for _, s in ipairs(segments) do
+    if math.abs(s.x0 - s.x1) < 1e-9 then
+        table.insert(x_crit, s.x0 - 0.5 * s.w)
+        table.insert(x_crit, s.x0 + 0.5 * s.w)
+    else
+        table.insert(y_crit, s.y0 - 0.5 * s.w)
+        table.insert(y_crit, s.y0 + 0.5 * s.w)
+    end
+end
+for _, px in ipairs(PAD_COLS) do
+    table.insert(x_crit, px - 0.5 * PATCH_W)
+    table.insert(x_crit, px - ANTIPAD_HALF)
+    table.insert(x_crit, px)
+    table.insert(x_crit, px + ANTIPAD_HALF)
+    table.insert(x_crit, px + 0.5 * PATCH_W)
+end
+for _, py in ipairs(PAD_ROWS) do
+    local yc = py + PROBE_Y_OFF
+    table.insert(y_crit, yc - 0.5 * PATCH_L)
+    table.insert(y_crit, py - ANTIPAD_HALF)
+    table.insert(y_crit, py)
+    table.insert(y_crit, py + ANTIPAD_HALF)
+    table.insert(y_crit, yc + 0.5 * PATCH_L)
+end
+
+local x_lines = refine_axis(x_crit, FEATURE_MM, max_xy)
+local y_lines = refine_axis(y_crit, FEATURE_MM, max_xy)
+
+-- Z lines: bottom air, bottom Teflon [-h..0], top Teflon [0..+h], top radiating air
+local z_lo = refine_axis({ -H_MM - air_mm, -H_MM }, FEATURE_MM, 1.4)
+local z_hi = refine_axis({ H_MM, H_MM + air_mm }, FEATURE_MM, 1.4)
+local n_sub = 3
+local z_lines = {}
+for i = 1, #z_lo - 1 do table.insert(z_lines, z_lo[i]) end
+for k = 0, n_sub do table.insert(z_lines, -H_MM + H_MM * k / n_sub) end
+for k = 1, n_sub do table.insert(z_lines, H_MM * k / n_sub) end
+for i = 2, #z_hi do table.insert(z_lines, z_hi[i]) end
+
+ems.name(string.format("5.8 GHz 4x4 Patch Array (%s)", MODE))
+ems.grid({ x = x_lines, y = y_lines, z = z_lines, unit = 1e-3 })
+
+ems.boundaries({
+    xmin = "cpml", xmax = "cpml",
+    ymin = "cpml", ymax = "cpml",
+    zmin = "cpml", zmax = "cpml",
+    pml_cells = 8,
+})
+
+local sigma_sub = TAN_D * 2.0 * math.pi * F0 * 8.8541878128e-12 * EPS_R
+ems.material("teflon", { eps_r = EPS_R, sigma = sigma_sub, color = { 0.22, 0.56, 0.34, 0.42 } })
+ems.material("ground", { pec = true, color = { 0.42, 0.38, 0.85, 0.80 } })
+ems.material("feed",   { pec = true, color = { 0.40, 0.85, 0.95, 1.00 } })
+ems.material("patch",  { pec = true, color = { 1.00, 0.67, 0.25, 1.00 } })
+
+-- Bottom feed substrate [-h..0] & Top radiating substrate [0..+h]
+ems.box("teflon", {
+    start = { BOARD.x_min, BOARD.y_min, -H_MM },
+    stop  = { BOARD.x_max, BOARD.y_max,  H_MM },
+    priority = 1,
+})
+
+-- Shared center ground plane at z = 0
+ems.box("ground", {
+    start = { BOARD.x_min, BOARD.y_min, 0.0 },
+    stop  = { BOARD.x_max, BOARD.y_max, 0.0 },
+    priority = 10,
+})
+
+-- Bottom Mas 1-to-16 corporate feed copper on z = -h
+for _, s in ipairs(segments) do
+    if math.abs(s.x0 - s.x1) < 1e-9 then
+        ems.box("feed", {
+            start = { s.x0 - 0.5 * s.w, math.min(s.y0, s.y1) - OVERLAP_MM, -H_MM },
+            stop  = { s.x0 + 0.5 * s.w, math.max(s.y0, s.y1) + OVERLAP_MM, -H_MM },
+            priority = 12,
+        })
+    else
+        ems.box("feed", {
+            start = { math.min(s.x0, s.x1) - OVERLAP_MM, s.y0 - 0.5 * s.w, -H_MM },
+            stop  = { math.max(s.x0, s.x1) + OVERLAP_MM, s.y0 + 0.5 * s.w, -H_MM },
+            priority = 12,
+        })
+    end
+end
+
+-- 16 Ground Antipads + 16 Probe Vias + 16 Top Radiating Patches (all co-polarized along +Y)
+for _, py in ipairs(PAD_ROWS) do
+    for _, px in ipairs(PAD_COLS) do
+        -- Ground clearance antipad (priority 12 > ground 10)
+        ems.box("teflon", {
+            start = { px - ANTIPAD_HALF, py - ANTIPAD_HALF, 0.0 },
+            stop  = { px + ANTIPAD_HALF, py + ANTIPAD_HALF, 0.0 },
+            priority = 12,
+        })
+        -- Vertical probe via connecting feed pad (z = -h) to patch (z = +h) (priority 15)
+        ems.cylinder("patch", {
+            start = { px, py, -H_MM },
+            stop  = { px, py,  H_MM },
+            radius = VIA_R,
+            priority = 15,
+        })
+        -- Top radiating copper patch at z = +h, offset so probe sits at 4.20 mm inset (100 Ohm)
+        local yc = py + PROBE_Y_OFF
+        ems.box("patch", {
+            start = { px - 0.5 * PATCH_W, yc - 0.5 * PATCH_L, H_MM },
+            stop  = { px + 0.5 * PATCH_W, yc + 0.5 * PATCH_L, H_MM },
+            priority = 14,
+        })
+    end
+end
+
+-- Single 50 Ohm SMA input port at (0, 0.5 mm) between bottom feed (z = -h) and ground (z = 0)
+ems.excite_gaussian({ f0 = F0, fc = 0.8e9 })
+ems.lumped_port({
+    id = 1,
+    r = 50.0,
+    axis = "z",
+    start = { 0.0, 0.5, -H_MM },
+    stop  = { 0.0, 0.5,  0.0 },
+    excite = true,
+    amplitude = 1.0,
+})
+
+ems.probe({ name = "broadside_ey", pos = { 0.0, 14.8, H_MM + 10.0 }, field = "ey" })
+ems.nf2ff({ freqs = { F0 }, margin = 2 })
+ems.sim({ max_steps = 30000, end_energy_db = -35.0 })
+
+print(string.format(
+    "Loaded 5.8 GHz 4x4 Patch Array [%s] | %d feed segs + 16 patches | grid %dx%dx%d (%.2fM cells)",
+    MODE, #segments, #x_lines, #y_lines, #z_lines,
+    (#x_lines * #y_lines * #z_lines) / 1e6
+))
