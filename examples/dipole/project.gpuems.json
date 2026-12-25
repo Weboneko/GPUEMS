@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "name": "2.4 GHz Half-Wave Dipole",
+  "description": "Free-space half-wave copper dipole with 8-cell CPML absorbing boundaries and 50 Ohm lumped feed port.",
+  "entry_script": "scene.luau",
+  "backend": "cuda",
+  "output_dir": "sim_out",
+  "openems": {
+    "openems_bin": null,
+    "nf2ff_bin": null
+  }
+}
