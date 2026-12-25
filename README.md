@@ -12,19 +12,20 @@ Licensed under **Apache-2.0** (strictly isolated from GPL-3.0 OpenEMS/CSXCAD via
 ```bash
 cargo run --release -p gpuems-app
 ```
-Use the top-bar mode switch **`[SCHEMATIC MODE | 3D EM MODE]`**:
-- **3D EM Mode**:
-  - **Left pane**: Sandboxed Luau script editor (`Ctrl+Enter` to compile & run, `Ctrl+S` to save), built-in presets (2.4 GHz dipole, PEC cavity, 5.8 GHz 1-to-16 feed array).
+Use the top-bar mode switch **`[ PROJECTS | SCHEMATIC | 3D EM ]`** (with compact `PROJECT`, `EDIT`, `SOLVER`, `EXPORT` dropdown menus and a dedicated bottom status bar):
+- **`PROJECTS` Hub**: Workspace folder scanner (`*.gpuems.json`), recent projects, `+ NEW PROJECT`, project duplication, multi-variant script switching, and project-local `parts/*.part.json` discovery (includes `examples/dipole/` and `examples/manager_tree_5g8/`).
+- **`3D EM` Mode**:
+  - **Left pane**: Sandboxed Luau script editor (`Ctrl+Enter` compile & run, `Ctrl+S` save, `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` undo/redo, variant switcher when a project defines variants).
   - **Right top**:
     - **`2D SLICE`**: Hardware-accelerated `wgpu` live field slice with physical graded-mesh coordinate lookup, cursor-centered zoom, drag pan, `XY`/`XZ`/`YZ`, `|E|`/`Ex`/`Ey`/`Ez`/`|H|`, colormaps, linear/dB, geometry & grid overlays.
     - **`3D VIEW`**: Depth-buffered `wgpu` 3D orbit viewport with solid/wireframe geometry meshes, live movable `XY`/`XZ`/`YZ` field cut planes, and 3D far-field directivity balloon overlay.
     - **`S-PARAMS`**: Live broadband $S_{ij}$ dB magnitude plot & Smith chart computed from true port $V(t)$ and Ampère-loop $I(t)$ waves, sequential multi-port `SWEEP PORTS`, and **Touchstone `.sNp` export** (`.s1p`–`.s17p`).
     - **`FAR-FIELD`**: On-GPU Huygens surface DFT + exact NF2FF far-field solver with 2D E-plane / H-plane polar radiation patterns, peak directivity (dBi), and total radiated power.
   - **Right bottom**: Simulation console (Luau `print()`, diagnostics, GPU throughput, OpenEMS logs).
-- **Schematic Mode (Qucs-Style RF Workbench)**:
-  - Interactive microstrip + lumped schematic editor (`MSUB`, `MLIN`, `MTEE`, `MCROSS`, `MBEND`, `MMBEND`, `MSTEP`, `MCOUPLED`, `MGAP`, `MVIA`, `MOPEN`, `R`, `L`, `C`, `Pac`, `GND`, `Wire`) + LineCalc microstrip synthesizer.
+- **`SCHEMATIC` Mode (Qucs-Style RF Workbench)**:
+  - Categorized visual vector preview palette (`ANTENNA`: `MPATCH`, `MDIPOLE`, `MSTUB`; `MICROSTRIP`: `MLIN`, `MTEE`, `MCROSS`, `MBEND`, `MMBEND`, `MSTEP`, `MCOUPLED`, `MGAP`, `MVIA`, `MOPEN`; `LUMPED`: `Pac`, `GND`, `R`, `L`, `C`; `JSON`: custom `*.part.json` project parts) + LineCalc microstrip synthesizer + `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` undo/redo with drag coalescing.
   - **Live `<2 ms` Fast Preview**: Instant Hammerstad–Jensen / Kirschning–Jansen analytical MNA S-parameter & Smith chart sweep + 2D copper footprint preview as you drag sliders or edit dimensions.
-  - **1-Click `COMPILE TO 3D EM →`**: Generates clean parametric Luau geometry + graded FDTD mesh + lumped ports and loads it directly into **3D EM Mode** for full-wave GPU verification (or exports fast `.sNp` Touchstone directly).
+  - **1-Click `COMPILE -> 3D EM`**: Generates clean parametric Luau geometry + graded FDTD mesh + lumped ports and loads it directly into **`3D EM`** mode for full-wave GPU verification (or exports fast `.sNp` Touchstone directly).
 
 ### Run the Release GPU Throughput Benchmark
 ```bash
