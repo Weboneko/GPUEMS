@@ -1172,16 +1172,28 @@ impl SchematicWorkspace {
             )
         };
 
-        // Background dot grid
-        let min_gx = ((rect.left() - origin.x) / self.grid_px).floor() as i32;
-        let max_gx = ((rect.right() - origin.x) / self.grid_px).ceil() as i32;
-        let min_gy = ((rect.top() - origin.y) / self.grid_px).floor() as i32;
-        let max_gy = ((rect.bottom() - origin.y) / self.grid_px).ceil() as i32;
+        // Fast adaptive background dot grid (2-tri sharp squares instead of 8-tri circles)
+        let stride = if grid_px < 14.0 { 2 } else { 1 };
+        let min_gx =
+            (((rect.left() - origin.x) / grid_px).floor() as i32).div_euclid(stride) * stride;
+        let max_gx = ((rect.right() - origin.x) / grid_px).ceil() as i32;
+        let min_gy =
+            (((rect.top() - origin.y) / grid_px).floor() as i32).div_euclid(stride) * stride;
+        let max_gy = ((rect.bottom() - origin.y) / grid_px).ceil() as i32;
         let dot_c = Color32::from_rgb(0x36, 0x36, 0x36);
-        for gy in min_gy..=max_gy {
-            for gx in min_gx..=max_gx {
-                p.circle_filled(g2s(gx, gy), 1.0, dot_c);
+        let dot_sz = Vec2::splat(1.8);
+        let mut gy = min_gy;
+        while gy <= max_gy {
+            let mut gx = min_gx;
+            while gx <= max_gx {
+                p.rect_filled(
+                    Rect::from_center_size(g2s(gx, gy), dot_sz),
+                    CornerRadius::ZERO,
+                    dot_c,
+                );
+                gx += stride;
             }
+            gy += stride;
         }
 
         // Interaction: click to select / wire / place

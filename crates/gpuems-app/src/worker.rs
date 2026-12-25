@@ -170,6 +170,9 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
     let mut auto_sparams = false;
     let mut last_live_ff = Instant::now();
     let mut last_live_sp = Instant::now();
+    // Cap presentation readbacks to ~35 FPS so fast grids never flood Linux X11/Wayland repaints.
+    let mut last_frame_emit = Instant::now() - Duration::from_secs(1);
+    const FRAME_PACE: Duration = Duration::from_millis(28);
 
     let emit = |ev: WorkerEvent| {
         let _ = ev_tx.send(ev);
@@ -578,12 +581,20 @@ fn worker_loop(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, ctx: egu
             if steps_to_run > 0 {
                 match s.step_batch(steps_to_run) {
                     Ok(stats) => {
-                        match s.read_slice(plane, slice_index, quantity) {
-                            Ok(slice) => emit(WorkerEvent::Frame { stats, slice }),
-                            Err(e) => emit(WorkerEvent::Log(
-                                LogLevel::Error,
-                                format!("Slice read failed: {e}"),
-                            )),
+                        let should_present = step_once
+                            || stats.converged
+                            || need_slice_refresh
+                            || stats.step <= steps_to_run
+                            || last_frame_emit.elapsed() >= FRAME_PACE;
+                        if should_present {
+                            last_frame_emit = Instant::now();
+                            match s.read_slice(plane, slice_index, quantity) {
+                                Ok(slice) => emit(WorkerEvent::Frame { stats, slice }),
+                                Err(e) => emit(WorkerEvent::Log(
+                                    LogLevel::Error,
+                                    format!("Slice read failed: {e}"),
+                                )),
+                            }
                         }
                         // Periodic live 3D far-field lobe & S-parameter auto-refresh while running
                         if running && !stats.converged {

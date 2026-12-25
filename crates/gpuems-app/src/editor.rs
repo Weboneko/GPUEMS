@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Frame, Margin, RichText, Stroke, TextFormat,
     text::LayoutJob,
@@ -33,6 +35,8 @@ pub struct LuauEditor {
     last_committed: String,
     pending_edit: bool,
     last_edit_time: f64,
+    cached_gutter: Option<(usize, Option<usize>, LayoutJob)>,
+    cached_galley: Option<(String, Option<usize>, Arc<egui::Galley>)>,
 }
 
 impl LuauEditor {
@@ -50,6 +54,8 @@ impl LuauEditor {
             redo_stack: Vec::new(),
             pending_edit: false,
             last_edit_time: 0.0,
+            cached_gutter: None,
+            cached_galley: None,
         }
     }
 
@@ -310,36 +316,57 @@ impl LuauEditor {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
-                            // Line number gutter
-                            let line_count = self.source.lines().count().max(1);
-                            let mut gutter_job = LayoutJob::default();
-                            let font = FontId::monospace(12.5);
-                            for ln in 1..=line_count {
-                                let is_err = err_line == Some(ln);
-                                let fg = if is_err { ERR } else { TEXT_MUTED };
-                                let bg = if is_err {
-                                    Color32::from_rgb(0x4a, 0x18, 0x18)
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                gutter_job.append(
-                                    &format!("{ln:>4} \n"),
-                                    0.0,
-                                    TextFormat {
-                                        font_id: font.clone(),
-                                        color: fg,
-                                        background: bg,
-                                        ..Default::default()
-                                    },
-                                );
+                            // Cached line number gutter (zero per-frame rebuild when unchanged)
+                            let line_count =
+                                self.source.bytes().filter(|&b| b == b'\n').count() + 1;
+                            let gutter_needs_rebuild = !matches!(
+                                &self.cached_gutter,
+                                Some((n, e, _)) if *n == line_count && *e == err_line
+                            );
+                            if gutter_needs_rebuild {
+                                let mut gutter_job = LayoutJob::default();
+                                let font = FontId::monospace(12.5);
+                                for ln in 1..=line_count {
+                                    let is_err = err_line == Some(ln);
+                                    let fg = if is_err { ERR } else { TEXT_MUTED };
+                                    let bg = if is_err {
+                                        Color32::from_rgb(0x4a, 0x18, 0x18)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    gutter_job.append(
+                                        &format!("{ln:>4} \n"),
+                                        0.0,
+                                        TextFormat {
+                                            font_id: font.clone(),
+                                            color: fg,
+                                            background: bg,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                self.cached_gutter = Some((line_count, err_line, gutter_job));
                             }
-                            ui.add(egui::Label::new(gutter_job).selectable(false));
+                            if let Some((_, _, job)) = &self.cached_gutter {
+                                ui.add(egui::Label::new(job.clone()).selectable(false));
+                            }
 
-                            // Syntax-highlighted Luau TextEdit
+                            // Cached syntax-highlighted Luau TextEdit (avoids re-lexing/shaping every frame)
+                            let cached_galley = &mut self.cached_galley;
                             let mut layouter =
                                 move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap_w: f32| {
-                                    let job = highlight_luau(buf.as_str(), err_line);
-                                    ui.fonts_mut(|f| f.layout_job(job))
+                                    let s = buf.as_str();
+                                    if let Some((prev_s, prev_err, galley)) = cached_galley.as_ref()
+                                        && *prev_err == err_line
+                                        && prev_s == s
+                                    {
+                                        return Arc::clone(galley);
+                                    }
+                                    let job = highlight_luau(s, err_line);
+                                    let galley = ui.fonts_mut(|f| f.layout_job(job));
+                                    *cached_galley =
+                                        Some((s.to_owned(), err_line, Arc::clone(&galley)));
+                                    galley
                                 };
 
                             let before_edit = self.source.clone();
@@ -376,6 +403,7 @@ fn highlight_luau(code: &str, err_line: Option<usize>) -> LayoutJob {
         ..Default::default()
     };
 
+    let total_lines = code.bytes().filter(|&b| b == b'\n').count() + 1;
     for (line_idx, line) in code.split('\n').enumerate() {
         let is_err = err_line == Some(line_idx + 1);
         let bg = if is_err {
@@ -456,7 +484,7 @@ fn highlight_luau(code: &str, err_line: Option<usize>) -> LayoutJob {
             i += ch_len;
         }
 
-        if line_idx + 1 < code.split('\n').count() {
+        if line_idx + 1 < total_lines {
             job.append("\n", 0.0, fmt(TEXT, bg));
         }
     }

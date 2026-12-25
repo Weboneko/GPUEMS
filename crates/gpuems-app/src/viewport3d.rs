@@ -71,6 +71,12 @@ pub struct Scene3DGpuState {
     color_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     blit_bg: wgpu::BindGroup,
+
+    // Dirty-tracking generation counters to eliminate per-frame GPU buffer re-uploads on Linux Vulkan
+    uploaded_mesh_gen: u64,
+    uploaded_line_gen: u64,
+    uploaded_cut_data_gen: u64,
+    uploaded_cut_axis_gen: u64,
 }
 
 impl Scene3DGpuState {
@@ -388,6 +394,10 @@ impl Scene3DGpuState {
             color_view,
             depth_view,
             blit_bg,
+            uploaded_mesh_gen: 0,
+            uploaded_line_gen: 0,
+            uploaded_cut_data_gen: 0,
+            uploaded_cut_axis_gen: 0,
         }
     }
 
@@ -501,14 +511,18 @@ fn make_offscreen(
 struct CutRenderPayload {
     uniforms: CutPlaneUniform,
     data: Arc<Vec<f32>>,
+    data_gen: u64,
     axis_coords: Arc<Vec<f32>>,
+    axis_gen: u64,
 }
 
 struct Scene3DCallback {
     pixel_size: [u32; 2],
     cam: CameraUniform,
     mesh_verts: Arc<Vec<MeshVertex>>,
+    mesh_gen: u64,
     line_verts: Arc<Vec<MeshVertex>>,
+    line_gen: u64,
     cut_payload: Option<CutRenderPayload>,
 }
 
@@ -531,17 +545,21 @@ impl egui_wgpu::CallbackTrait for Scene3DCallback {
         if self.mesh_verts.len() > st.mesh_vcap {
             st.mesh_vcap = self.mesh_verts.len().next_power_of_two();
             st.mesh_vbuf = make_vbuf(device, "gpuems_3d_mesh_vbuf", st.mesh_vcap);
+            st.uploaded_mesh_gen = 0;
         }
-        if !self.mesh_verts.is_empty() {
+        if !self.mesh_verts.is_empty() && self.mesh_gen != st.uploaded_mesh_gen {
             queue.write_buffer(&st.mesh_vbuf, 0, bytemuck::cast_slice(&self.mesh_verts));
+            st.uploaded_mesh_gen = self.mesh_gen;
         }
 
         if self.line_verts.len() > st.line_vcap {
             st.line_vcap = self.line_verts.len().next_power_of_two();
             st.line_vbuf = make_vbuf(device, "gpuems_3d_line_vbuf", st.line_vcap);
+            st.uploaded_line_gen = 0;
         }
-        if !self.line_verts.is_empty() {
+        if !self.line_verts.is_empty() && self.line_gen != st.uploaded_line_gen {
             queue.write_buffer(&st.line_vbuf, 0, bytemuck::cast_slice(&self.line_verts));
+            st.uploaded_line_gen = self.line_gen;
         }
 
         if let Some(cut) = &self.cut_payload {
@@ -549,11 +567,13 @@ impl egui_wgpu::CallbackTrait for Scene3DCallback {
             if cut.data.len().max(4) > st.cut_data_cap {
                 st.cut_data_cap = cut.data.len().max(4).next_power_of_two();
                 st.cut_data_buf = make_storage(device, "gpuems_3d_cut_data", st.cut_data_cap);
+                st.uploaded_cut_data_gen = 0;
                 rebuild = true;
             }
             if cut.axis_coords.len().max(4) > st.cut_axis_cap {
                 st.cut_axis_cap = cut.axis_coords.len().max(4).next_power_of_two();
                 st.cut_axis_buf = make_storage(device, "gpuems_3d_cut_axis", st.cut_axis_cap);
+                st.uploaded_cut_axis_gen = 0;
                 rebuild = true;
             }
             if rebuild {
@@ -566,11 +586,13 @@ impl egui_wgpu::CallbackTrait for Scene3DCallback {
                 );
             }
             queue.write_buffer(&st.cut_uniform_buf, 0, bytemuck::bytes_of(&cut.uniforms));
-            if !cut.data.is_empty() {
+            if !cut.data.is_empty() && cut.data_gen != st.uploaded_cut_data_gen {
                 queue.write_buffer(&st.cut_data_buf, 0, bytemuck::cast_slice(&cut.data));
+                st.uploaded_cut_data_gen = cut.data_gen;
             }
-            if !cut.axis_coords.is_empty() {
+            if !cut.axis_coords.is_empty() && cut.axis_gen != st.uploaded_cut_axis_gen {
                 queue.write_buffer(&st.cut_axis_buf, 0, bytemuck::cast_slice(&cut.axis_coords));
+                st.uploaded_cut_axis_gen = cut.axis_gen;
             }
         }
 
@@ -662,6 +684,11 @@ pub struct Viewport3D {
     geom_lines: Arc<Vec<MeshVertex>>,
     farfield_mesh: Arc<Vec<MeshVertex>>,
     combined_mesh: Arc<Vec<MeshVertex>>,
+    mesh_gen: u64,
+    line_gen: u64,
+    cut_axis_cache: Arc<Vec<f32>>,
+    cut_axis_plane: Option<SlicePlane>,
+    cut_axis_gen: u64,
 }
 
 impl Default for Viewport3D {
@@ -683,6 +710,11 @@ impl Default for Viewport3D {
             geom_lines: Arc::new(Vec::new()),
             farfield_mesh: Arc::new(Vec::new()),
             combined_mesh: Arc::new(Vec::new()),
+            mesh_gen: 0,
+            line_gen: 0,
+            cut_axis_cache: Arc::new(Vec::new()),
+            cut_axis_plane: None,
+            cut_axis_gen: 0,
         }
     }
 }
@@ -823,6 +855,8 @@ impl Viewport3D {
 
         self.geom_mesh = Arc::new(tris);
         self.geom_lines = Arc::new(lines);
+        self.line_gen = self.line_gen.wrapping_add(1).max(1);
+        self.cut_axis_plane = None;
         if clear_farfield {
             self.farfield_mesh = Arc::new(Vec::new());
         }
@@ -921,6 +955,7 @@ impl Viewport3D {
             out.extend_from_slice(&self.farfield_mesh);
         }
         self.combined_mesh = Arc::new(out);
+        self.mesh_gen = self.mesh_gen.wrapping_add(1).max(1);
     }
 
     fn norm_pt(&self, p: [f64; 3]) -> [f32; 3] {
@@ -1123,10 +1158,15 @@ impl Viewport3D {
                             (o, sub3(u_end, o), sub3(v_end, o), &g.y, &g.z)
                         }
                     };
-                    let mut ax = Vec::with_capacity(u_lines.len() + v_lines.len());
-                    push_norm_axis(&mut ax, u_lines);
-                    push_norm_axis(&mut ax, v_lines);
-                    let has_axis = u32::from(ax.len() == sf.width + sf.height);
+                    if self.cut_axis_plane != Some(*plane) {
+                        let mut ax = Vec::with_capacity(u_lines.len() + v_lines.len());
+                        push_norm_axis(&mut ax, u_lines);
+                        push_norm_axis(&mut ax, v_lines);
+                        self.cut_axis_cache = Arc::new(ax);
+                        self.cut_axis_plane = Some(*plane);
+                        self.cut_axis_gen = self.cut_axis_gen.wrapping_add(1).max(1);
+                    }
+                    let has_axis = u32::from(self.cut_axis_cache.len() == sf.width + sf.height);
 
                     Some(CutRenderPayload {
                         uniforms: CutPlaneUniform {
@@ -1144,7 +1184,9 @@ impl Viewport3D {
                             opacity: self.cut_opacity,
                         },
                         data: Arc::clone(&sf.data),
-                        axis_coords: Arc::new(ax),
+                        data_gen: sf.generation,
+                        axis_coords: Arc::clone(&self.cut_axis_cache),
+                        axis_gen: self.cut_axis_gen,
                     })
                 } else {
                     None
@@ -1160,11 +1202,13 @@ impl Viewport3D {
                         pixel_size: [pw, ph],
                         cam,
                         mesh_verts: Arc::clone(&self.combined_mesh),
+                        mesh_gen: self.mesh_gen,
                         line_verts: if self.show_wireframe {
                             Arc::clone(&self.geom_lines)
                         } else {
                             Arc::new(Vec::new())
                         },
+                        line_gen: self.line_gen,
                         cut_payload,
                     },
                 );

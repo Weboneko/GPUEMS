@@ -54,6 +54,8 @@ pub struct FieldSliceGpuState {
     axis_buf: wgpu::Buffer,
     axis_cap: usize,
     bind_group: wgpu::BindGroup,
+    uploaded_data_gen: u64,
+    uploaded_axis_gen: u64,
 }
 
 impl FieldSliceGpuState {
@@ -159,28 +161,35 @@ impl FieldSliceGpuState {
             axis_buf,
             axis_cap: initial_axis_cap,
             bind_group,
+            uploaded_data_gen: 0,
+            uploaded_axis_gen: 0,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         uniforms: SliceUniforms,
         data: &[f32],
+        data_gen: u64,
         axis_coords: &[f32],
+        axis_gen: u64,
     ) {
         let mut rebuild_bg = false;
         let needed_data = data.len().max(4);
         if needed_data > self.data_cap {
             self.data_cap = needed_data.next_power_of_two();
             self.data_buf = create_storage_buf(device, "gpuems_slice_data", self.data_cap);
+            self.uploaded_data_gen = 0;
             rebuild_bg = true;
         }
         let needed_axis = axis_coords.len().max(4);
         if needed_axis > self.axis_cap {
             self.axis_cap = needed_axis.next_power_of_two();
             self.axis_buf = create_storage_buf(device, "gpuems_slice_axis", self.axis_cap);
+            self.uploaded_axis_gen = 0;
             rebuild_bg = true;
         }
         if rebuild_bg {
@@ -193,11 +202,13 @@ impl FieldSliceGpuState {
             );
         }
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-        if !data.is_empty() {
+        if !data.is_empty() && data_gen != self.uploaded_data_gen {
             queue.write_buffer(&self.data_buf, 0, bytemuck::cast_slice(data));
+            self.uploaded_data_gen = data_gen;
         }
-        if !axis_coords.is_empty() {
+        if !axis_coords.is_empty() && axis_gen != self.uploaded_axis_gen {
             queue.write_buffer(&self.axis_buf, 0, bytemuck::cast_slice(axis_coords));
+            self.uploaded_axis_gen = axis_gen;
         }
     }
 }
@@ -241,7 +252,9 @@ fn create_bind_group(
 struct FieldSliceCallback {
     uniforms: SliceUniforms,
     data: Arc<Vec<f32>>,
+    data_gen: u64,
     axis_coords: Arc<Vec<f32>>,
+    axis_gen: u64,
 }
 
 impl egui_wgpu::CallbackTrait for FieldSliceCallback {
@@ -254,7 +267,15 @@ impl egui_wgpu::CallbackTrait for FieldSliceCallback {
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         if let Some(state) = resources.get_mut::<FieldSliceGpuState>() {
-            state.upload(device, queue, self.uniforms, &self.data, &self.axis_coords);
+            state.upload(
+                device,
+                queue,
+                self.uniforms,
+                &self.data,
+                self.data_gen,
+                &self.axis_coords,
+                self.axis_gen,
+            );
         }
         Vec::new()
     }
@@ -277,6 +298,7 @@ pub struct SliceFrame {
     pub width: usize,
     pub height: usize,
     pub data: Arc<Vec<f32>>,
+    pub generation: u64,
     pub min_val: f32,
     pub max_val: f32,
 }
@@ -298,6 +320,8 @@ pub struct FieldViewport {
     pub primitives: Vec<(PrimitiveSpec, bool)>,
     pub peak_display_scale: f32,
     axis_coords_cache: Arc<Vec<f32>>,
+    axis_gen: u64,
+    slice_gen: u64,
 }
 
 impl Default for FieldViewport {
@@ -318,6 +342,8 @@ impl Default for FieldViewport {
             primitives: Vec::new(),
             peak_display_scale: 1e-6,
             axis_coords_cache: Arc::new(Vec::new()),
+            axis_gen: 1,
+            slice_gen: 0,
         }
     }
 }
@@ -370,15 +396,18 @@ impl FieldViewport {
         push_normalized(&mut buf, u_lines);
         push_normalized(&mut buf, v_lines);
         self.axis_coords_cache = Arc::new(buf);
+        self.axis_gen = self.axis_gen.wrapping_add(1).max(1);
     }
 
     pub fn update_slice(&mut self, slice: FieldSlice2D) {
         let cur_max = slice.min_val.abs().max(slice.max_val.abs());
         self.peak_display_scale = (self.peak_display_scale * 0.96).max(cur_max).max(1e-9);
+        self.slice_gen = self.slice_gen.wrapping_add(1).max(1);
         self.slice_data = Some(SliceFrame {
             width: slice.width,
             height: slice.height,
             data: Arc::new(slice.values),
+            generation: self.slice_gen,
             min_val: slice.min_val,
             max_val: slice.max_val,
         });
@@ -563,7 +592,9 @@ impl FieldViewport {
                             FieldSliceCallback {
                                 uniforms,
                                 data: Arc::clone(&frame.data),
+                                data_gen: frame.generation,
                                 axis_coords: Arc::clone(&self.axis_coords_cache),
+                                axis_gen: self.axis_gen,
                             },
                         );
                         ui.painter().with_clip_rect(outer_rect).add(cb);

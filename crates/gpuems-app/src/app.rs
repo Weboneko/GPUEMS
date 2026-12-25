@@ -510,6 +510,10 @@ impl GpuemsApp {
     }
 
     fn drain_worker_events(&mut self) {
+        // Coalesce queued Frame/SliceOnly events so only the freshest slice uploads per UI frame.
+        let mut latest_frame = None;
+        let mut latest_slice_only = None;
+
         while let Some(ev) = self.worker.try_recv() {
             match ev {
                 WorkerEvent::Loaded {
@@ -529,13 +533,14 @@ impl GpuemsApp {
                     self.sparam_matrix = None;
                     self.farfield_pattern = None;
                     self.running = auto_run;
+                    latest_frame = None;
+                    latest_slice_only = None;
                 }
                 WorkerEvent::Frame { stats, slice } => {
-                    self.last_stats = Some(stats);
-                    self.viewport.update_slice(slice);
+                    latest_frame = Some((stats, slice));
                 }
                 WorkerEvent::SliceOnly(slice) => {
-                    self.viewport.update_slice(slice);
+                    latest_slice_only = Some(slice);
                 }
                 WorkerEvent::SParamsReady(mat) => {
                     self.sparam_matrix = Some(mat);
@@ -551,6 +556,13 @@ impl GpuemsApp {
                     self.running = false;
                 }
             }
+        }
+
+        if let Some((stats, slice)) = latest_frame {
+            self.last_stats = Some(stats);
+            self.viewport.update_slice(slice);
+        } else if let Some(slice) = latest_slice_only {
+            self.viewport.update_slice(slice);
         }
     }
 
