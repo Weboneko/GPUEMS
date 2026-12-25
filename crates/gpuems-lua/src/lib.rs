@@ -25,7 +25,34 @@ pub struct ParamDecl {
     pub min: f64,
     pub max: f64,
     pub step: Option<f64>,
+    #[serde(default)]
+    pub log: bool,
     pub unit: String,
+}
+
+impl ParamDecl {
+    /// Clamp `raw` into `[min, max]` and snap to `step` grid (anchored at `min`) if configured.
+    pub fn snap(&self, raw: f64) -> f64 {
+        let clamped = raw.clamp(self.min, self.max);
+        if let Some(step) = self.step
+            && step > 0.0
+            && step.is_finite()
+        {
+            let k = ((clamped - self.min) / step).round();
+            (self.min + k * step).clamp(self.min, self.max)
+        } else {
+            clamped
+        }
+    }
+}
+
+/// Pre-FDTD geometric or DRC constraint recorded via `ems.constraint(name, margin_or_bool)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConstraintEval {
+    pub name: String,
+    /// `>= 0.0` indicates feasible (safety margin); `< 0.0` indicates violation depth `|margin|`.
+    pub margin: f64,
+    pub satisfied: bool,
 }
 
 /// Output of evaluating a Luau scene script.
@@ -34,6 +61,36 @@ pub struct EvalOutput {
     pub scene: SceneSpec,
     pub logs: Vec<String>,
     pub params: Vec<ParamDecl>,
+    pub constraints: Vec<ConstraintEval>,
+}
+
+impl EvalOutput {
+    /// Returns `true` if every declared `ems.constraint(...)` passed (or none were declared).
+    pub fn all_constraints_satisfied(&self) -> bool {
+        self.constraints.iter().all(|c| c.satisfied)
+    }
+
+    /// Total violation magnitude `sum(max(0, -margin))` across all failed constraints.
+    pub fn constraint_violation(&self) -> f64 {
+        self.constraints
+            .iter()
+            .filter(|c| !c.satisfied)
+            .map(|c| (-c.margin).max(1e-6))
+            .sum()
+    }
+}
+
+/// Result of evaluating a Luau script in optimization/sweep mode, where failed `ems.constraint(...)`
+/// checks may return early before calling `ems.grid(...)` without triggering a script error.
+#[derive(Debug, Clone)]
+pub enum OptEvalOutcome {
+    Feasible(Box<EvalOutput>),
+    Infeasible {
+        constraints: Vec<ConstraintEval>,
+        params: Vec<ParamDecl>,
+        logs: Vec<String>,
+        violation: f64,
+    },
 }
 
 struct BuilderState {
@@ -51,6 +108,7 @@ struct BuilderState {
     sim: SimSettings,
     logs: Vec<String>,
     params: Vec<ParamDecl>,
+    constraints: Vec<ConstraintEval>,
     overrides: HashMap<String, f64>,
 }
 
@@ -74,6 +132,7 @@ impl Default for BuilderState {
             sim: SimSettings::default(),
             logs: Vec::new(),
             params: Vec::new(),
+            constraints: Vec::new(),
             overrides: HashMap::new(),
         }
     }
@@ -138,7 +197,76 @@ pub fn eval_scene_with_params(
         scene,
         logs: std::mem::take(&mut st.logs),
         params: std::mem::take(&mut st.params),
+        constraints: std::mem::take(&mut st.constraints),
     })
+}
+
+/// Evaluate a Luau script for optimization/sweeps: checks `ems.constraint(...)` immediately
+/// before scene validation so scripts can short-circuit infeasible geometries without wasted FDTD.
+pub fn eval_scene_for_opt(
+    source: &str,
+    chunk_name: &str,
+    overrides: &HashMap<String, f64>,
+) -> Result<OptEvalOutcome, ScriptError> {
+    let lua = Lua::new();
+    let state = Arc::new(Mutex::new(BuilderState {
+        overrides: overrides.clone(),
+        ..BuilderState::default()
+    }));
+
+    register_print(&lua, Arc::clone(&state)).map_err(ScriptError::from_mlua)?;
+    register_ems_api(&lua, Arc::clone(&state)).map_err(ScriptError::from_mlua)?;
+    lua.sandbox(true).map_err(ScriptError::from_mlua)?;
+
+    lua.load(source)
+        .set_name(chunk_name)
+        .exec()
+        .map_err(ScriptError::from_mlua)?;
+
+    let mut st = state.lock().expect("builder mutex poisoned");
+    let constraints = std::mem::take(&mut st.constraints);
+    let any_failed = constraints.iter().any(|c| !c.satisfied);
+    if any_failed {
+        let violation = constraints
+            .iter()
+            .filter(|c| !c.satisfied)
+            .map(|c| (-c.margin).max(1e-6))
+            .sum();
+        return Ok(OptEvalOutcome::Infeasible {
+            constraints,
+            params: std::mem::take(&mut st.params),
+            logs: std::mem::take(&mut st.logs),
+            violation,
+        });
+    }
+
+    let grid = st.grid.take().ok_or_else(|| {
+        ScriptError::Scene(gpuems_core::CoreError::InvalidScene(
+            "script did not define a grid (call ems.grid(...) or ems.uniform_grid(...))".into(),
+        ))
+    })?;
+
+    let scene = SceneSpec {
+        name: st.name.clone(),
+        grid,
+        materials: std::mem::take(&mut st.materials),
+        primitives: std::mem::take(&mut st.primitives),
+        boundaries: st.boundaries,
+        excitation: st.excitation,
+        sources: std::mem::take(&mut st.sources),
+        ports: std::mem::take(&mut st.ports),
+        probes: std::mem::take(&mut st.probes),
+        nf2ff: st.nf2ff.take(),
+        sim: st.sim.clone(),
+    };
+    scene.validate()?;
+
+    Ok(OptEvalOutcome::Feasible(Box::new(EvalOutput {
+        scene,
+        logs: std::mem::take(&mut st.logs),
+        params: std::mem::take(&mut st.params),
+        constraints,
+    })))
 }
 
 /// Rewrite the default numeric literal of matching `ems.param("NAME", <default>, ...)` calls
@@ -261,7 +389,7 @@ fn register_ems_api(lua: &Lua, state: Arc<Mutex<BuilderState>>) -> LuaResult<()>
         )?;
     }
 
-    // ems.param(name, default, { min = ..., max = ..., step = ..., unit = "mm" }) -> number
+    // ems.param(name, default, { min = ..., max = ..., step = ..., log = false, unit = "mm" }) -> number
     {
         let st = Arc::clone(&state);
         ems.set(
@@ -273,7 +401,7 @@ fn register_ems_api(lua: &Lua, state: Arc<Mutex<BuilderState>>) -> LuaResult<()>
                             "ems.param('{name}'): default must be finite"
                         )));
                     }
-                    let (min, max, step, unit) = if let Some(t) = opts {
+                    let (min, max, step, log, unit) = if let Some(t) = opts {
                         let lo = t
                             .get::<Option<f64>>("min")?
                             .unwrap_or_else(|| (default * 0.5).min(default - 1.0));
@@ -281,19 +409,33 @@ fn register_ems_api(lua: &Lua, state: Arc<Mutex<BuilderState>>) -> LuaResult<()>
                             .get::<Option<f64>>("max")?
                             .unwrap_or_else(|| (default * 1.5).max(default + 1.0));
                         let step = t.get::<Option<f64>>("step")?;
+                        let log = t.get::<Option<bool>>("log")?.unwrap_or(false);
                         let unit = t.get::<Option<String>>("unit")?.unwrap_or_default();
-                        (lo, hi, step, unit)
+                        (lo, hi, step, log, unit)
                     } else {
                         (
                             (default * 0.5).min(default - 1.0),
                             (default * 1.5).max(default + 1.0),
                             None,
+                            false,
                             String::new(),
                         )
                     };
                     if !min.is_finite() || !max.is_finite() || min >= max {
                         return Err(mlua::Error::runtime(format!(
                             "ems.param('{name}'): invalid bounds [{min}, {max}]"
+                        )));
+                    }
+                    if log && min <= 0.0 {
+                        return Err(mlua::Error::runtime(format!(
+                            "ems.param('{name}'): log = true requires min > 0 (got {min})"
+                        )));
+                    }
+                    if let Some(s) = step
+                        && (!s.is_finite() || s <= 0.0)
+                    {
+                        return Err(mlua::Error::runtime(format!(
+                            "ems.param('{name}'): step must be finite and > 0 (got {s})"
                         )));
                     }
 
@@ -305,6 +447,7 @@ fn register_ems_api(lua: &Lua, state: Arc<Mutex<BuilderState>>) -> LuaResult<()>
                             min,
                             max,
                             step,
+                            log,
                             unit,
                         });
                     }
@@ -317,6 +460,42 @@ fn register_ems_api(lua: &Lua, state: Arc<Mutex<BuilderState>>) -> LuaResult<()>
                     Ok(val)
                 },
             )?,
+        )?;
+    }
+
+    // ems.constraint(name, margin_or_bool) -> bool (true if satisfied)
+    {
+        let st = Arc::clone(&state);
+        ems.set(
+            "constraint",
+            lua.create_function(move |_, (name, val): (String, Value)| {
+                let (margin, satisfied) = match val {
+                    Value::Boolean(b) => (if b { 1.0 } else { -1.0 }, b),
+                    Value::Integer(i) => {
+                        let m = i as f64;
+                        (m, m >= 0.0)
+                    }
+                    Value::Number(n) => {
+                        if !n.is_finite() {
+                            return Err(mlua::Error::runtime(format!(
+                                "ems.constraint('{name}'): margin must be finite"
+                            )));
+                        }
+                        (n, n >= 0.0)
+                    }
+                    other => {
+                        return Err(mlua::Error::runtime(format!(
+                            "ems.constraint('{name}'): expected number margin or boolean, got {other:?}"
+                        )));
+                    }
+                };
+                st.lock().unwrap().constraints.push(ConstraintEval {
+                    name,
+                    margin,
+                    satisfied,
+                });
+                Ok(satisfied)
+            })?,
         )?;
     }
 
@@ -876,5 +1055,60 @@ print(string.format("L=%.3f,W=%.3f", L, W))
         assert!(patched.contains("ems.param(\"PATCH_W\", 16.5, { min = 12.0"));
         let re_eval = eval_scene(&patched).expect("patched eval");
         assert_eq!(re_eval.logs[0], "L=13.440,W=16.500");
+    }
+
+    #[test]
+    fn ems_param_log_step_and_constraints_work() {
+        let src = r#"
+local L = ems.param("PATCH_L", 13.5, { min = 10.0, max = 16.0, step = 0.05, unit = "mm" })
+local G = ems.param("GAP_W", 0.25, { min = 0.08, max = 2.0, log = true, unit = "mm" })
+local inset = ems.param("INSET", 4.0, { min = 1.0, max = 9.0, unit = "mm" })
+
+local ok1 = ems.constraint("inset_limit", 0.45 * L - inset)
+local ok2 = ems.constraint("min_gap", G >= 0.12)
+if not (ok1 and ok2) then
+    return
+end
+
+ems.uniform_grid({ nx = 8, ny = 8, nz = 8, dx = 1e-3 })
+ems.boundaries({ xmin = "pec", xmax = "pec", ymin = "pec", ymax = "pec", zmin = "pec", zmax = "pec" })
+"#;
+        // Feasible default case
+        let feas = eval_scene_for_opt(src, "test.luau", &HashMap::new()).expect("feasible");
+        match feas {
+            OptEvalOutcome::Feasible(out) => {
+                assert_eq!(out.params.len(), 3);
+                assert_eq!(out.params[0].step, Some(0.05));
+                assert!(!out.params[0].log);
+                assert!(out.params[1].log);
+                assert!(out.all_constraints_satisfied());
+                assert!((out.params[0].snap(13.524) - 13.50).abs() < 1e-9);
+                assert!((out.params[0].snap(13.526) - 13.55).abs() < 1e-9);
+            }
+            OptEvalOutcome::Infeasible { .. } => panic!("expected feasible"),
+        }
+
+        // Infeasible override case (early return before grid should NOT error!)
+        let mut bad_ov = HashMap::new();
+        bad_ov.insert("INSET".into(), 8.0); // 0.45 * 13.5 - 8.0 = -1.925
+        bad_ov.insert("GAP_W".into(), 0.10); // < 0.12 -> false (-1.0)
+        let infeas = eval_scene_for_opt(src, "test.luau", &bad_ov).expect("infeasible ok");
+        match infeas {
+            OptEvalOutcome::Infeasible {
+                constraints,
+                violation,
+                ..
+            } => {
+                assert_eq!(constraints.len(), 2);
+                assert!(!constraints[0].satisfied);
+                assert!(!constraints[1].satisfied);
+                assert!((violation - 2.925).abs() < 1e-6);
+            }
+            OptEvalOutcome::Feasible(_) => panic!("expected infeasible"),
+        }
+
+        // Invalid log param with min <= 0 must error
+        let bad_log = r#"local x = ems.param("X", 1.0, { min = 0.0, max = 5.0, log = true })"#;
+        assert!(eval_scene(bad_log).is_err());
     }
 }
