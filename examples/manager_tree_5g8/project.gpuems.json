@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "name": "5.8 GHz 4x4 Manager-Tree Feed (Mas)",
+  "description": "0.76 mm Teflon (er=3.0) 1-to-16 corporate feed network with raised-U phase trims (125 segments, 17 ports; OpenEMS ref S11 -16.26 dB, 5.70 deg phase spread).",
+  "entry_script": "scene.luau",
+  "schematic_file": "schematic.json",
+  "parts_dir": "parts",
+  "default_mode": "em3d",
+  "tags": [
+    "5.8 GHz",
+    "4x4 Array",
+    "17-Port",
+    "Teflon 0.76mm"
+  ],
+  "variants": [
+    {
+      "label": "Phase-Trim Final (Parametric)",
+      "script": "scene.luau",
+      "description": "Parametric Luau generator with MODE = phase-trim | 2d-taper | row-taper | uniform and configurable FEATURE_MM."
+    },
+    {
+      "label": "2D Taper Approx (0.15mm / 13.17M)",
+      "script": "scene_2d_taper_exact.luau",
+      "description": "Exact 457x406x71 OpenEMS feature-aligned mesh converted from em_076_2d_taper_approx/model.xml."
+    }
+  ],
+  "backend": "cuda",
+  "output_dir": "sim_out",
+  "openems": {
+    "openems_bin": null,
+    "nf2ff_bin": null
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "5.8 GHz 4x4 Manager-Tree Feed (Mas)",
+  "substrate": {
+    "eps_r": 3.0,
+    "h_mm": 0.76,
+    "tan_d": 0.0018,
+    "t_mm": 0.035
+  },
+  "sweep": {
+    "f_start_ghz": 4.5,
+    "f_stop_ghz": 7.5,
+    "f0_ghz": 5.8,
+    "n_points": 241
+  },
+  "components": [],
+  "wires": []
+}

@@ -599,4 +599,41 @@ assert(os.execute == nil, "os.execute must not exist in Luau sandbox")
 "#;
         eval_scene(script).unwrap();
     }
+
+    #[test]
+    fn manager_tree_5g8_project_compiles_all_modes() {
+        let src = include_str!("../../../examples/manager_tree_5g8/scene.luau");
+        for (mode, expected_segs) in [
+            ("phase-trim", 125usize),
+            ("2d-taper", 93usize),
+            ("row-taper", 93usize),
+            ("uniform", 61usize),
+        ] {
+            let mod_src = src.replace(
+                "local MODE: string = \"phase-trim\"",
+                &format!("local MODE: string = \"{mode}\""),
+            );
+            // Use coarser mesh in unit test so voxelization stays fast while checking exact geometry/ports
+            let fast_src = mod_src.replace(
+                "local FEATURE_MM: number = 0.25",
+                "local FEATURE_MM: number = 0.80",
+            );
+            let out = eval_scene_named(&fast_src, mode)
+                .unwrap_or_else(|e| panic!("manager_tree mode '{mode}' failed: {e}"));
+            assert_eq!(
+                out.scene.ports.len(),
+                17,
+                "mode '{mode}' should have 17 lumped ports"
+            );
+            // primitives = teflon + ground + copper segments
+            assert_eq!(
+                out.scene.primitives.len(),
+                expected_segs + 2,
+                "mode '{mode}' expected {expected_segs} copper segments"
+            );
+            let compiled = CompiledScene::compile(&out.scene)
+                .unwrap_or_else(|e| panic!("manager_tree '{mode}' compile failed: {e}"));
+            assert!(compiled.dt > 0.0);
+        }
+    }
 }
