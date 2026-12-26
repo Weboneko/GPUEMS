@@ -6,7 +6,9 @@ use eframe::egui_wgpu::{self, wgpu};
 use gpuems_core::{FieldQuantity, Grid3D, PrimitiveKind, PrimitiveSpec, SlicePlane};
 use gpuems_gpu::FieldSlice2D;
 
-use crate::theme::{ACCENT, BG, BG_DARK, BORDER, OK, TEXT_MUTED, accent_button};
+use crate::theme::{
+    ACCENT, BG, BG_DARK, BORDER, OK, TEXT, TEXT_MUTED, full_width_bar, subtle_button, toggle_button,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Colormap {
@@ -426,97 +428,98 @@ impl FieldViewport {
     pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
         let mut slice_changed = false;
 
-        Frame::new()
-            .fill(BG)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::ZERO)
-            .inner_margin(Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for p in SlicePlane::ALL {
-                        let short = match p {
-                            SlicePlane::Xy => "XY",
-                            SlicePlane::Xz => "XZ",
-                            SlicePlane::Yz => "YZ",
-                        };
-                        if accent_button(ui, short, self.plane == p).clicked() && self.plane != p {
-                            self.plane = p;
-                            self.slice_index = self.max_index_for_plane(p) / 2;
-                            self.peak_display_scale = 1e-6;
-                            self.zoom = 1.0;
-                            self.pan = Vec2::ZERO;
-                            self.rebuild_axis_coords();
-                            slice_changed = true;
-                        }
+        // Single slim full-width bar; secondary toggles live cleanly inside `DISPLAY v`
+        full_width_bar(ui, BG, Margin::symmetric(8, 3), |ui| {
+            ui.horizontal(|ui| {
+                for p in SlicePlane::ALL {
+                    let short = match p {
+                        SlicePlane::Xy => "XY",
+                        SlicePlane::Xz => "XZ",
+                        SlicePlane::Yz => "YZ",
+                    };
+                    if toggle_button(ui, short, self.plane == p).clicked() && self.plane != p {
+                        self.plane = p;
+                        self.slice_index = self.max_index_for_plane(p) / 2;
+                        self.peak_display_scale = 1e-6;
+                        self.zoom = 1.0;
+                        self.pan = Vec2::ZERO;
+                        self.rebuild_axis_coords();
+                        slice_changed = true;
                     }
+                }
 
-                    let max_idx = self.max_index_for_plane(self.plane);
-                    if max_idx > 0 {
-                        let mut idx = self.slice_index.min(max_idx);
-                        let resp = ui.add(
-                            egui::Slider::new(&mut idx, 0..=max_idx)
-                                .prefix("CUT:")
-                                .show_value(true),
-                        );
-                        if resp.changed() {
-                            self.slice_index = idx;
-                            slice_changed = true;
-                        }
+                let max_idx = self.max_index_for_plane(self.plane);
+                if max_idx > 0 {
+                    let mut idx = self.slice_index.min(max_idx);
+                    let resp = ui.add(
+                        egui::Slider::new(&mut idx, 0..=max_idx)
+                            .prefix("CUT:")
+                            .show_value(true),
+                    );
+                    if resp.changed() {
+                        self.slice_index = idx;
+                        slice_changed = true;
                     }
+                }
 
-                    ui.separator();
-
-                    egui::ComboBox::from_id_salt("field_qty_combo")
-                        .selected_text(self.quantity.label())
-                        .width(64.0)
-                        .show_ui(ui, |ui| {
-                            for q in FieldQuantity::ALL {
-                                if ui
-                                    .selectable_value(&mut self.quantity, q, q.label())
-                                    .changed()
-                                {
-                                    self.colormap = match q {
-                                        FieldQuantity::EMag | FieldQuantity::HMag => {
-                                            Colormap::Amber
-                                        }
-                                        _ => Colormap::Diverging,
-                                    };
-                                    self.peak_display_scale = 1e-6;
-                                    slice_changed = true;
-                                }
+                egui::ComboBox::from_id_salt("field_qty_combo")
+                    .selected_text(self.quantity.label())
+                    .width(58.0)
+                    .show_ui(ui, |ui| {
+                        for q in FieldQuantity::ALL {
+                            if ui
+                                .selectable_value(&mut self.quantity, q, q.label())
+                                .changed()
+                            {
+                                self.colormap = match q {
+                                    FieldQuantity::EMag | FieldQuantity::HMag => Colormap::Amber,
+                                    _ => Colormap::Diverging,
+                                };
+                                self.peak_display_scale = 1e-6;
+                                slice_changed = true;
                             }
-                        });
+                        }
+                    });
 
-                    egui::ComboBox::from_id_salt("colormap_combo")
-                        .selected_text(self.colormap.label())
-                        .width(92.0)
-                        .show_ui(ui, |ui| {
-                            for cm in Colormap::ALL {
-                                ui.selectable_value(&mut self.colormap, cm, cm.label());
-                            }
-                        });
+                if toggle_button(
+                    ui,
+                    if self.log_scale { "dB" } else { "LIN" },
+                    self.log_scale,
+                )
+                .on_hover_text("Toggle logarithmic dB / linear field scale")
+                .clicked()
+                {
+                    self.log_scale = !self.log_scale;
+                }
 
-                    if accent_button(
-                        ui,
-                        if self.log_scale { "dB" } else { "LIN" },
-                        self.log_scale,
-                    )
-                    .clicked()
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("DISPLAY", |ui| {
+                        ui.label(egui::RichText::new("COLORMAP").color(TEXT_MUTED).small());
+                        for cm in Colormap::ALL {
+                            ui.selectable_value(&mut self.colormap, cm, cm.label());
+                        }
+                        ui.separator();
+                        ui.checkbox(&mut self.show_geometry, "Geometry Overlay");
+                        ui.checkbox(&mut self.show_grid, "Mesh Grid");
+                        if self.log_scale {
+                            ui.separator();
+                            ui.add(
+                                egui::Slider::new(&mut self.db_floor, -80.0..=-10.0)
+                                    .prefix("Floor: ")
+                                    .suffix(" dB"),
+                            );
+                        }
+                    });
+                    if subtle_button(ui, "FIT")
+                        .on_hover_text("Reset zoom & pan (F)")
+                        .clicked()
                     {
-                        self.log_scale = !self.log_scale;
-                    }
-                    if accent_button(ui, "GEOM", self.show_geometry).clicked() {
-                        self.show_geometry = !self.show_geometry;
-                    }
-                    if accent_button(ui, "GRID", self.show_grid).clicked() {
-                        self.show_grid = !self.show_grid;
-                    }
-                    if accent_button(ui, "FIT", false).clicked() {
                         self.zoom = 1.0;
                         self.pan = Vec2::ZERO;
                     }
                 });
             });
+        });
 
         Frame::new()
             .fill(BG_DARK)
@@ -527,6 +530,15 @@ impl FieldViewport {
                 let avail = ui.available_size();
                 let (outer_rect, response) =
                     ui.allocate_exact_size(avail.max(Vec2::splat(64.0)), egui::Sense::drag());
+
+                // F hotkey resets zoom/pan when hovered
+                if response.hovered()
+                    && !ui.ctx().egui_wants_keyboard_input()
+                    && ui.input(|i| i.key_pressed(egui::Key::F))
+                {
+                    self.zoom = 1.0;
+                    self.pan = Vec2::ZERO;
+                }
 
                 // Cursor-centered smooth zoom without stretching or explosion
                 if response.hovered() {
@@ -570,8 +582,7 @@ impl FieldViewport {
                         let uv_max_y =
                             (quad_rect.bottom() - clipped_rect.top()) / quad_rect.height();
 
-                        let has_axis_coords =
-                            u32::from(self.axis_coords_cache.len() == w + h);
+                        let has_axis_coords = u32::from(self.axis_coords_cache.len() == w + h);
 
                         let uniforms = SliceUniforms {
                             width: w as u32,
@@ -615,31 +626,147 @@ impl FieldViewport {
                         self.paint_geometry_overlay(&painter, quad_rect);
                     }
 
-                    let hud = format!(
-                        "{} [{w}x{h}]  zoom:{:.2}x  min:{min_v:+.2e}  max:{max_v:+.2e}  scale:{:.2e}",
+                    // Compact right-edge colorbar legend
+                    self.paint_colorbar(&painter, outer_rect);
+
+                    // Hover coordinate + exact field value readout
+                    let mut hud = format!(
+                        "{} [{w}x{h}]  zoom:{:.2}x  min:{min_v:+.2e}  max:{max_v:+.2e}",
                         self.quantity.label(),
                         self.zoom,
-                        self.peak_display_scale
                     );
+                    if let Some(hp) = response.hover_pos()
+                        && quad_rect.contains(hp)
+                        && let Some(g) = &self.grid
+                    {
+                        let nu = ((hp.x - quad_rect.left()) / quad_rect.width()).clamp(0.0, 1.0);
+                        let nv = ((quad_rect.bottom() - hp.y) / quad_rect.height()).clamp(0.0, 1.0);
+                        let (bmin, bmax) = g.bounds();
+                        let (u_lbl, v_lbl, pu, pv) = match self.plane {
+                            SlicePlane::Xy => (
+                                "x",
+                                "y",
+                                bmin[0] + (bmax[0] - bmin[0]) * nu as f64,
+                                bmin[1] + (bmax[1] - bmin[1]) * nv as f64,
+                            ),
+                            SlicePlane::Xz => (
+                                "x",
+                                "z",
+                                bmin[0] + (bmax[0] - bmin[0]) * nu as f64,
+                                bmin[2] + (bmax[2] - bmin[2]) * nv as f64,
+                            ),
+                            SlicePlane::Yz => (
+                                "y",
+                                "z",
+                                bmin[1] + (bmax[1] - bmin[1]) * nu as f64,
+                                bmin[2] + (bmax[2] - bmin[2]) * nv as f64,
+                            ),
+                        };
+                        let ix = ((nu * (w.saturating_sub(1)) as f32).round() as usize)
+                            .min(w.saturating_sub(1));
+                        let iy = ((nv * (h.saturating_sub(1)) as f32).round() as usize)
+                            .min(h.saturating_sub(1));
+                        let sample = frame.data.get(iy * w + ix).copied().unwrap_or(0.0);
+                        hud = format!(
+                            "{u_lbl}={:.2}mm  {v_lbl}={:.2}mm  |  {}={sample:+.3e}",
+                            pu * 1e3,
+                            pv * 1e3,
+                            self.quantity.label()
+                        );
+                    }
                     painter.text(
                         outer_rect.left_bottom() + Vec2::new(8.0, -8.0),
                         egui::Align2::LEFT_BOTTOM,
                         hud,
-                        egui::FontId::monospace(11.0),
+                        egui::FontId::monospace(10.5),
                         TEXT_MUTED,
                     );
                 } else {
                     ui.painter().text(
                         outer_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "NO FIELD DATA — PRESS RUN OR CTRL+ENTER",
-                        egui::FontId::monospace(13.0),
+                        "NO FIELD DATA — PRESS RUN (F5)",
+                        egui::FontId::monospace(12.5),
                         TEXT_MUTED,
                     );
                 }
             });
 
         slice_changed
+    }
+
+    fn paint_colorbar(&self, painter: &egui::Painter, outer: Rect) {
+        if outer.width() < 220.0 || outer.height() < 120.0 {
+            return;
+        }
+        let bar_w = 10.0;
+        let bar_h = (outer.height() * 0.45).clamp(72.0, 180.0);
+        let bar_rect = Rect::from_min_size(
+            Pos2::new(outer.right() - 18.0, outer.center().y - bar_h * 0.5),
+            Vec2::new(bar_w, bar_h),
+        );
+        let steps = 28usize;
+        let step_h = bar_h / steps as f32;
+        for s in 0..steps {
+            let frac = 1.0 - (s as f32 + 0.5) / steps as f32; // 1.0 at top, 0.0 at bottom
+            let rgb = match self.colormap {
+                Colormap::Diverging => sample_diverging(frac * 2.0 - 1.0),
+                Colormap::Amber => sample_amber(frac),
+                Colormap::Viridis => sample_viridis(frac),
+            };
+            let seg = Rect::from_min_size(
+                Pos2::new(bar_rect.left(), bar_rect.top() + s as f32 * step_h),
+                Vec2::new(bar_w, step_h + 0.5),
+            );
+            painter.rect_filled(seg, CornerRadius::ZERO, rgb);
+        }
+        painter.rect_stroke(
+            bar_rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, BORDER),
+            egui::StrokeKind::Outside,
+        );
+        let (top_lbl, mid_lbl, bot_lbl) = if self.log_scale {
+            (
+                "0 dB".to_owned(),
+                format!("{:.0}", self.db_floor * 0.5),
+                format!("{:.0} dB", self.db_floor),
+            )
+        } else if self.colormap == Colormap::Diverging {
+            (
+                format!("+{:.1e}", self.peak_display_scale),
+                "0".to_owned(),
+                format!("-{:.1e}", self.peak_display_scale),
+            )
+        } else {
+            (
+                format!("{:.1e}", self.peak_display_scale),
+                format!("{:.1e}", self.peak_display_scale * 0.5),
+                "0".to_owned(),
+            )
+        };
+        let font = egui::FontId::monospace(9.5);
+        painter.text(
+            Pos2::new(bar_rect.left() - 4.0, bar_rect.top()),
+            egui::Align2::RIGHT_TOP,
+            top_lbl,
+            font.clone(),
+            TEXT,
+        );
+        painter.text(
+            Pos2::new(bar_rect.left() - 4.0, bar_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            mid_lbl,
+            font.clone(),
+            TEXT_MUTED,
+        );
+        painter.text(
+            Pos2::new(bar_rect.left() - 4.0, bar_rect.bottom()),
+            egui::Align2::RIGHT_BOTTOM,
+            bot_lbl,
+            font,
+            TEXT,
+        );
     }
 
     fn compute_quad_rect(&self, outer: Rect) -> Rect {
@@ -787,5 +914,52 @@ fn push_normalized(out: &mut Vec<f32>, lines: &[f64]) {
     let span = (hi - lo).max(1e-12);
     for &v in lines {
         out.push(((v - lo) / span) as f32);
+    }
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let r = (a[0] + (b[0] - a[0]) * t).clamp(0.0, 1.0);
+    let g = (a[1] + (b[1] - a[1]) * t).clamp(0.0, 1.0);
+    let bl = (a[2] + (b[2] - a[2]) * t).clamp(0.0, 1.0);
+    Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (bl * 255.0) as u8)
+}
+
+fn sample_amber(t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let c0 = [0.094, 0.094, 0.094];
+    let c1 = [0.42, 0.09, 0.22];
+    let c2 = [1.0, 0.671, 0.251];
+    let c3 = [1.0, 0.97, 0.88];
+    if t < 0.35 {
+        lerp3(c0, c1, t / 0.35)
+    } else if t < 0.78 {
+        lerp3(c1, c2, (t - 0.35) / 0.43)
+    } else {
+        lerp3(c2, c3, (t - 0.78) / 0.22)
+    }
+}
+
+fn sample_diverging(s: f32) -> Color32 {
+    let s = s.clamp(-1.0, 1.0);
+    let z = [0.129, 0.129, 0.129];
+    let neg = [0.18, 0.58, 0.95];
+    let pos = [1.0, 0.671, 0.251];
+    if s >= 0.0 {
+        lerp3(z, pos, s.powf(0.8))
+    } else {
+        lerp3(z, neg, (-s).powf(0.8))
+    }
+}
+
+fn sample_viridis(t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let c0 = [0.11, 0.09, 0.22];
+    let c1 = [0.13, 0.56, 0.55];
+    let c2 = [0.99, 0.91, 0.15];
+    if t < 0.5 {
+        lerp3(c0, c1, t * 2.0)
+    } else {
+        lerp3(c1, c2, (t - 0.5) * 2.0)
     }
 }

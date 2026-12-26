@@ -5,7 +5,16 @@ use eframe::egui::{
     text::LayoutJob,
 };
 
-use crate::theme::{ACCENT, BG, BG_DARK, BORDER, ERR, TEXT, TEXT_MUTED, accent_button};
+use crate::theme::{
+    ACCENT, BG, BG_DARK, BORDER, ERR, TEXT, TEXT_MUTED, full_width_bar, left_truncated_label,
+    subtle_button,
+};
+
+#[derive(Debug, Default)]
+pub struct EditorAction {
+    pub collapse_requested: bool,
+    pub switch_variant: Option<usize>,
+}
 
 const LUAU_KEYWORDS: &[&str] = &[
     "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local",
@@ -175,16 +184,15 @@ impl LuauEditor {
         self.error_message = None;
     }
 
-    /// Render the left Luau script editor pane.
-    /// Returns `(trigger_compile, optional_new_variant_index)`.
+    /// Render the left Luau script editor pane (clean header without inline UNDO/REDO/COMPILE clutter).
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
         variants: &[gpuems_core::ProjectVariant],
         active_variant: usize,
-    ) -> (bool, Option<usize>) {
-        let mut trigger_reload = false;
-        let mut picked_variant = None;
+        live_in_flight: bool,
+    ) -> EditorAction {
+        let mut action = EditorAction::default();
 
         // Intercept Ctrl+Shift+Z / Ctrl+Y (Redo) before Ctrl+Z (Undo) so TextEdit never double-handles
         // and so undo/redo keeps working even after clicking outside the text box.
@@ -204,92 +212,65 @@ impl LuauEditor {
             self.commit_pending();
         }
 
-        // Pane header (two-row layout when variants exist so controls never overlap)
-        Frame::new()
-            .fill(BG)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::ZERO)
-            .inner_margin(Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("LUAU").color(ACCENT));
-                        let name = if self.dirty {
-                            format!("{}*", self.file_label)
-                        } else {
-                            self.file_label.clone()
-                        };
-                        let right_reserve = 175.0;
-                        let name_w = (ui.available_width() - right_reserve).max(40.0);
-                        ui.add_sized(
-                            [name_w, 18.0],
-                            egui::Label::new(RichText::new(&name).color(TEXT_MUTED))
-                                .truncate()
-                                .halign(egui::Align::LEFT),
-                        )
-                        .on_hover_text(&name);
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if accent_button(ui, "COMPILE", true)
-                                .on_hover_text("Compile & Run (Ctrl+Enter)")
-                                .clicked()
-                            {
-                                trigger_reload = true;
-                            }
-                            if ui
-                                .add_enabled(
-                                    self.can_redo(),
-                                    egui::Button::new(RichText::new("REDO").small())
-                                        .corner_radius(CornerRadius::ZERO),
-                                )
-                                .on_hover_text("Redo (Ctrl+Shift+Z / Ctrl+Y)")
-                                .clicked()
-                            {
-                                self.redo();
-                            }
-                            if ui
-                                .add_enabled(
-                                    self.can_undo(),
-                                    egui::Button::new(RichText::new("UNDO").small())
-                                        .corner_radius(CornerRadius::ZERO),
-                                )
-                                .on_hover_text("Undo (Ctrl+Z)")
-                                .clicked()
-                            {
-                                self.undo();
-                            }
-                        });
+        // Full-width minimal editor header (file label + optional variant + collapse)
+        full_width_bar(ui, BG, Margin::symmetric(8, 3), |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("LUAU")
+                            .color(ACCENT)
+                            .family(egui::FontFamily::Name("bold".into()))
+                            .small(),
+                    );
+                    let name = if self.dirty {
+                        format!("{}*", self.file_label)
+                    } else {
+                        self.file_label.clone()
+                    };
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if subtle_button(ui, "<<")
+                            .on_hover_text("Hide Luau Editor (Ctrl+B)")
+                            .clicked()
+                        {
+                            action.collapse_requested = true;
+                        }
+                        if live_in_flight {
+                            ui.label(RichText::new("SYNC...").color(ACCENT).small());
+                        }
+                        let name_w = ui.available_width().max(40.0);
+                        left_truncated_label(ui, name_w, RichText::new(&name).color(TEXT).small())
+                            .on_hover_text(&name);
                     });
-
-                    if variants.len() > 1 {
-                        ui.add_space(3.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("VARIANT").color(TEXT_MUTED).small());
-                            let cur_lbl = variants
-                                .get(active_variant)
-                                .map(|v| v.label.as_str())
-                                .unwrap_or("Variant");
-                            let combo_w = (ui.available_width() - 4.0).max(120.0);
-                            egui::ComboBox::from_id_salt("project_variant_combo")
-                                .selected_text(cur_lbl)
-                                .width(combo_w)
-                                .truncate()
-                                .show_ui(ui, |ui| {
-                                    for (idx, v) in variants.iter().enumerate() {
-                                        let resp =
-                                            ui.selectable_label(active_variant == idx, &v.label);
-                                        if !v.description.is_empty() {
-                                            resp.clone().on_hover_text(&v.description);
-                                        }
-                                        if resp.clicked() && idx != active_variant {
-                                            picked_variant = Some(idx);
-                                        }
-                                    }
-                                });
-                        });
-                    }
                 });
+
+                if variants.len() > 1 {
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("VARIANT").color(TEXT_MUTED).small());
+                        let cur_lbl = variants
+                            .get(active_variant)
+                            .map(|v| v.label.as_str())
+                            .unwrap_or("Variant");
+                        let combo_w = (ui.available_width() - 4.0).max(100.0);
+                        egui::ComboBox::from_id_salt("project_variant_combo")
+                            .selected_text(cur_lbl)
+                            .width(combo_w)
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                for (idx, v) in variants.iter().enumerate() {
+                                    let resp = ui.selectable_label(active_variant == idx, &v.label);
+                                    if !v.description.is_empty() {
+                                        resp.clone().on_hover_text(&v.description);
+                                    }
+                                    if resp.clicked() && idx != active_variant {
+                                        action.switch_variant = Some(idx);
+                                    }
+                                }
+                            });
+                    });
+                }
             });
+        });
 
         // Inline error bar when Luau reports a diagnostic
         if let Some(msg) = &self.error_message {
@@ -299,11 +280,12 @@ impl LuauEditor {
                 .corner_radius(CornerRadius::ZERO)
                 .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.label(RichText::new(msg).color(ERR).small());
                 });
         }
 
-        // Code area with synchronized line-number gutter
+        // Code area: vertical scroll synchronizes pinned line-number gutter + horizontal code scroll
         let err_line = self.error_line;
         Frame::new()
             .fill(BG_DARK)
@@ -311,12 +293,12 @@ impl LuauEditor {
             .corner_radius(CornerRadius::ZERO)
             .inner_margin(Margin::same(4))
             .show(ui, |ui| {
-                egui::ScrollArea::both()
-                    .id_salt("luau_editor_scroll")
+                egui::ScrollArea::vertical()
+                    .id_salt("luau_editor_vscroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
-                            // Cached line number gutter (zero per-frame rebuild when unchanged)
+                            // Pinned line number gutter (never scrolls away horizontally)
                             let line_count =
                                 self.source.bytes().filter(|&b| b == b'\n').count() + 1;
                             let gutter_needs_rebuild = !matches!(
@@ -351,43 +333,51 @@ impl LuauEditor {
                                 ui.add(egui::Label::new(job.clone()).selectable(false));
                             }
 
-                            // Cached syntax-highlighted Luau TextEdit (avoids re-lexing/shaping every frame)
-                            let cached_galley = &mut self.cached_galley;
-                            let mut layouter =
-                                move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap_w: f32| {
-                                    let s = buf.as_str();
-                                    if let Some((prev_s, prev_err, galley)) = cached_galley.as_ref()
-                                        && *prev_err == err_line
-                                        && prev_s == s
-                                    {
-                                        return Arc::clone(galley);
-                                    }
-                                    let job = highlight_luau(s, err_line);
-                                    let galley = ui.fonts_mut(|f| f.layout_job(job));
-                                    *cached_galley =
-                                        Some((s.to_owned(), err_line, Arc::clone(&galley)));
-                                    galley
-                                };
+                            // Horizontal scroll exclusively for code lines
+                            egui::ScrollArea::horizontal()
+                                .id_salt("luau_editor_hscroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let cached_galley = &mut self.cached_galley;
+                                    let mut layouter =
+                                        move |ui: &egui::Ui,
+                                              buf: &dyn egui::TextBuffer,
+                                              _wrap_w: f32| {
+                                            let s = buf.as_str();
+                                            if let Some((prev_s, prev_err, galley)) =
+                                                cached_galley.as_ref()
+                                                && *prev_err == err_line
+                                                && prev_s == s
+                                            {
+                                                return Arc::clone(galley);
+                                            }
+                                            let job = highlight_luau(s, err_line);
+                                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                                            *cached_galley =
+                                                Some((s.to_owned(), err_line, Arc::clone(&galley)));
+                                            galley
+                                        };
 
-                            let before_edit = self.source.clone();
-                            let resp = ui.add(
-                                egui::TextEdit::multiline(&mut self.source)
-                                    .id_salt("luau_text_edit")
-                                    .font(egui::TextStyle::Monospace)
-                                    .code_editor()
-                                    .frame(Frame::NONE)
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(line_count.max(30))
-                                    .layouter(&mut layouter),
-                            );
-                            if resp.changed() {
-                                self.record_edit(before_edit, now);
-                            }
+                                    let before_edit = self.source.clone();
+                                    let resp = ui.add(
+                                        egui::TextEdit::multiline(&mut self.source)
+                                            .id_salt("luau_text_edit")
+                                            .font(egui::TextStyle::Monospace)
+                                            .code_editor()
+                                            .frame(Frame::NONE)
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(line_count.max(30))
+                                            .layouter(&mut layouter),
+                                    );
+                                    if resp.changed() {
+                                        self.record_edit(before_edit, now);
+                                    }
+                                });
                         });
                     });
             });
 
-        (trigger_reload, picked_variant)
+        action
     }
 }
 

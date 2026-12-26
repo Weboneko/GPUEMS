@@ -1399,10 +1399,10 @@ impl eframe::App for GpuemsApp {
             AppMode::Em3D => {
                 // Left Pane: Collapsible Luau Script Editor (proportional default width)
                 if self.show_editor {
-                    let mut reload_triggered = false;
-                    let mut switch_var = None;
+                    let mut ed_action = crate::editor::EditorAction::default();
                     let variants = self.project.variants.clone();
                     let active_var = self.active_variant;
+                    let in_flight = self.preview_in_flight;
                     let default_ed_w = (ui.available_width() * 0.34).clamp(300.0, 500.0);
                     egui::Panel::left("left_editor")
                         .resizable(true)
@@ -1410,14 +1410,13 @@ impl eframe::App for GpuemsApp {
                         .min_size(260.0)
                         .frame(Frame::new().fill(BG).inner_margin(Margin::same(4)))
                         .show(ui, |ui| {
-                            let (reload, picked) = self.editor.ui(ui, &variants, active_var);
-                            reload_triggered = reload;
-                            switch_var = picked;
+                            ed_action = self.editor.ui(ui, &variants, active_var, in_flight);
                         });
-                    if let Some(idx) = switch_var {
+                    if ed_action.collapse_requested {
+                        self.show_editor = false;
+                    }
+                    if let Some(idx) = ed_action.switch_variant {
                         self.switch_variant(idx);
-                    } else if reload_triggered {
-                        self.compile_and_load(true);
                     } else {
                         self.tick_live_preview(ui.ctx());
                     }
@@ -1546,9 +1545,9 @@ impl eframe::App for GpuemsApp {
                                             &mut self.viewport.plane,
                                             &mut self.viewport.slice_index,
                                             &mut self.viewport.quantity,
-                                            self.viewport.colormap,
-                                            self.viewport.log_scale,
-                                            self.viewport.db_floor,
+                                            &mut self.viewport.colormap,
+                                            &mut self.viewport.log_scale,
+                                            &mut self.viewport.db_floor,
                                             self.viewport.peak_display_scale,
                                             self.viewport.slice_data.as_ref(),
                                         );

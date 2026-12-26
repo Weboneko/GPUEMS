@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use eframe::egui::{self, CornerRadius, Frame, Margin, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, Pos2, RichText, Stroke, Vec2};
 use eframe::egui_wgpu::{self, wgpu};
 use gpuems_core::{FieldQuantity, Grid3D, PrimitiveKind, SceneSpec, SlicePlane};
 
-use crate::theme::{BG, BG_DARK, BORDER, TEXT_MUTED, accent_button};
+use crate::theme::{
+    BG, BG_DARK, BORDER, ERR, OK, TEXT_MUTED, full_width_bar, subtle_button, toggle_button,
+};
 use crate::viewport::Colormap;
 
 #[repr(C)]
@@ -689,6 +691,7 @@ pub struct Viewport3D {
     cut_axis_cache: Arc<Vec<f32>>,
     cut_axis_plane: Option<SlicePlane>,
     cut_axis_gen: u64,
+    last_mesh_flags: (bool, bool),
 }
 
 impl Default for Viewport3D {
@@ -715,6 +718,7 @@ impl Default for Viewport3D {
             cut_axis_cache: Arc::new(Vec::new()),
             cut_axis_plane: None,
             cut_axis_gen: 0,
+            last_mesh_flags: (true, true),
         }
     }
 }
@@ -975,110 +979,144 @@ impl Viewport3D {
         plane: &mut SlicePlane,
         slice_index: &mut usize,
         quantity: &mut FieldQuantity,
-        colormap: Colormap,
-        log_scale: bool,
-        db_floor: f32,
+        colormap: &mut Colormap,
+        log_scale: &mut bool,
+        db_floor: &mut f32,
         peak_scale: f32,
         slice_frame: Option<&crate::viewport::SliceFrame>,
     ) -> bool {
         let mut slice_changed = false;
-        let mut mesh_dirty = false;
 
-        Frame::new()
-            .fill(BG)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::ZERO)
-            .inner_margin(Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if accent_button(ui, "ISO", false).clicked() {
-                        self.yaw = 0.72;
-                        self.pitch = 0.58;
-                        self.target = [0.0; 3];
+        // Single slim full-width strip: live slice controls (left) + FIT & compact DISPLAY menu (right).
+        full_width_bar(ui, BG, Margin::symmetric(8, 3), |ui| {
+            ui.horizontal(|ui| {
+                if self.show_cut_plane {
+                    for p in SlicePlane::ALL {
+                        let lbl = match p {
+                            SlicePlane::Xy => "XY",
+                            SlicePlane::Xz => "XZ",
+                            SlicePlane::Yz => "YZ",
+                        };
+                        if toggle_button(ui, lbl, *plane == p).clicked() && *plane != p {
+                            *plane = p;
+                            if let Some(g) = &self.grid {
+                                *slice_index = match p {
+                                    SlicePlane::Xy => g.nz() / 2,
+                                    SlicePlane::Xz => g.ny() / 2,
+                                    SlicePlane::Yz => g.nx() / 2,
+                                };
+                            }
+                            slice_changed = true;
+                        }
                     }
-                    if accent_button(ui, "TOP", false).clicked() {
-                        self.yaw = 0.0;
-                        self.pitch = 1.54;
-                        self.target = [0.0; 3];
+                    if let Some(g) = &self.grid {
+                        let max_i = match *plane {
+                            SlicePlane::Xy => g.nz().saturating_sub(1),
+                            SlicePlane::Xz => g.ny().saturating_sub(1),
+                            SlicePlane::Yz => g.nx().saturating_sub(1),
+                        };
+                        let mut idx = (*slice_index).min(max_i);
+                        if ui
+                            .add(egui::Slider::new(&mut idx, 0..=max_i).prefix("CUT:"))
+                            .changed()
+                        {
+                            *slice_index = idx;
+                            slice_changed = true;
+                        }
                     }
-                    if accent_button(ui, "FRONT", false).clicked() {
-                        self.yaw = 0.0;
-                        self.pitch = 0.05;
-                        self.target = [0.0; 3];
-                    }
-                    if accent_button(ui, "FIT", false).clicked() {
-                        self.distance = 2.35;
-                        self.target = [0.0; 3];
-                    }
-                    ui.separator();
-
-                    if accent_button(ui, "SOLID", self.show_solid).clicked() {
-                        self.show_solid = !self.show_solid;
-                        mesh_dirty = true;
-                    }
-                    if accent_button(ui, "WIRE", self.show_wireframe).clicked() {
-                        self.show_wireframe = !self.show_wireframe;
-                    }
-                    if accent_button(ui, "CUT PLANE", self.show_cut_plane).clicked() {
-                        self.show_cut_plane = !self.show_cut_plane;
-                    }
-                    if !self.farfield_mesh.is_empty()
-                        && accent_button(ui, "3D LOBE", self.show_farfield).clicked()
-                    {
-                        self.show_farfield = !self.show_farfield;
-                        mesh_dirty = true;
-                    }
-
-                    if self.show_cut_plane {
-                        ui.separator();
-                        for p in SlicePlane::ALL {
-                            let lbl = match p {
-                                SlicePlane::Xy => "XY",
-                                SlicePlane::Xz => "XZ",
-                                SlicePlane::Yz => "YZ",
-                            };
-                            if accent_button(ui, lbl, *plane == p).clicked() && *plane != p {
-                                *plane = p;
-                                if let Some(g) = &self.grid {
-                                    *slice_index = match p {
-                                        SlicePlane::Xy => g.nz() / 2,
-                                        SlicePlane::Xz => g.ny() / 2,
-                                        SlicePlane::Yz => g.nx() / 2,
-                                    };
+                    egui::ComboBox::from_id_salt("qty_3d_combo")
+                        .selected_text(quantity.label())
+                        .width(56.0)
+                        .show_ui(ui, |ui| {
+                            for q in FieldQuantity::ALL {
+                                if ui.selectable_value(quantity, q, q.label()).changed() {
+                                    slice_changed = true;
                                 }
-                                slice_changed = true;
                             }
-                        }
-                        if let Some(g) = &self.grid {
-                            let max_i = match *plane {
-                                SlicePlane::Xy => g.nz().saturating_sub(1),
-                                SlicePlane::Xz => g.ny().saturating_sub(1),
-                                SlicePlane::Yz => g.nx().saturating_sub(1),
-                            };
-                            let mut idx = (*slice_index).min(max_i);
-                            if ui
-                                .add(egui::Slider::new(&mut idx, 0..=max_i).prefix("CUT:"))
-                                .changed()
-                            {
-                                *slice_index = idx;
-                                slice_changed = true;
+                        });
+                } else if let Some(g) = &self.grid {
+                    let (bmin, bmax) = g.bounds();
+                    ui.label(
+                        RichText::new(format!(
+                            "DOMAIN {:.1} x {:.1} x {:.1} mm",
+                            (bmax[0] - bmin[0]) * 1e3,
+                            (bmax[1] - bmin[1]) * 1e3,
+                            (bmax[2] - bmin[2]) * 1e3,
+                        ))
+                        .color(TEXT_MUTED)
+                        .small(),
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("DISPLAY", |ui| {
+                        ui.label(RichText::new("CAMERA").color(TEXT_MUTED).small());
+                        ui.horizontal(|ui| {
+                            if subtle_button(ui, "ISO").on_hover_text("Key 0").clicked() {
+                                self.yaw = 0.72;
+                                self.pitch = 0.58;
+                                self.target = [0.0; 3];
+                                ui.close();
                             }
+                            if subtle_button(ui, "TOP").on_hover_text("Key 7").clicked() {
+                                self.yaw = 0.0;
+                                self.pitch = 1.54;
+                                self.target = [0.0; 3];
+                                ui.close();
+                            }
+                            if subtle_button(ui, "FRONT").on_hover_text("Key 1").clicked() {
+                                self.yaw = 0.0;
+                                self.pitch = 0.05;
+                                self.target = [0.0; 3];
+                                ui.close();
+                            }
+                        });
+                        ui.separator();
+                        ui.label(RichText::new("LAYERS").color(TEXT_MUTED).small());
+                        ui.checkbox(&mut self.show_solid, "Solid Geometry");
+                        ui.checkbox(&mut self.show_wireframe, "Wireframe Grid Box");
+                        ui.checkbox(&mut self.show_cut_plane, "Live Field Cut Plane");
+                        if !self.farfield_mesh.is_empty() {
+                            ui.checkbox(&mut self.show_farfield, "3D Radiation Lobe");
                         }
-                        egui::ComboBox::from_id_salt("qty_3d_combo")
-                            .selected_text(quantity.label())
-                            .width(60.0)
-                            .show_ui(ui, |ui| {
-                                for q in FieldQuantity::ALL {
-                                    if ui.selectable_value(quantity, q, q.label()).changed() {
-                                        slice_changed = true;
+                        if self.show_cut_plane {
+                            ui.separator();
+                            ui.label(RichText::new("CUT PLANE").color(TEXT_MUTED).small());
+                            ui.checkbox(log_scale, "Logarithmic (dB) Scale");
+                            ui.horizontal(|ui| {
+                                for cm in Colormap::ALL {
+                                    if toggle_button(ui, cm.label(), *colormap == cm).clicked() {
+                                        *colormap = cm;
                                     }
                                 }
                             });
+                            ui.add(
+                                egui::Slider::new(&mut self.cut_opacity, 0.15..=1.0)
+                                    .prefix("Opacity: "),
+                            );
+                            if *log_scale {
+                                ui.add(
+                                    egui::Slider::new(db_floor, -80.0..=-10.0)
+                                        .prefix("Floor: ")
+                                        .suffix(" dB"),
+                                );
+                            }
+                        }
+                    });
+                    if subtle_button(ui, "FIT")
+                        .on_hover_text("Reset camera zoom & target (F)")
+                        .clicked()
+                    {
+                        self.distance = 2.35;
+                        self.target = [0.0; 3];
                     }
                 });
             });
+        });
 
-        if mesh_dirty {
+        let cur_flags = (self.show_solid, self.show_farfield);
+        if cur_flags != self.last_mesh_flags {
+            self.last_mesh_flags = cur_flags;
             self.rebuild_combined_mesh();
         }
 
@@ -1090,6 +1128,28 @@ impl Viewport3D {
             .show(ui, |ui| {
                 let avail = ui.available_size().max(Vec2::splat(64.0));
                 let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::drag());
+
+                // Single-key CAD camera shortcuts when hovered and editor doesn't hold focus
+                if resp.hovered() && !ui.ctx().egui_wants_keyboard_input() {
+                    ui.input(|i| {
+                        if i.key_pressed(egui::Key::F) {
+                            self.distance = 2.35;
+                            self.target = [0.0; 3];
+                        } else if i.key_pressed(egui::Key::Num0) {
+                            self.yaw = 0.72;
+                            self.pitch = 0.58;
+                            self.target = [0.0; 3];
+                        } else if i.key_pressed(egui::Key::Num7) {
+                            self.yaw = 0.0;
+                            self.pitch = 1.54;
+                            self.target = [0.0; 3];
+                        } else if i.key_pressed(egui::Key::Num1) {
+                            self.yaw = 0.0;
+                            self.pitch = 0.05;
+                            self.target = [0.0; 3];
+                        }
+                    });
+                }
 
                 // Orbit with left drag, pan with right/middle drag, zoom with scroll
                 if resp.dragged_by(egui::PointerButton::Primary) {
@@ -1176,10 +1236,10 @@ impl Viewport3D {
                             axis_v: [axis_v[0], axis_v[1], axis_v[2], 0.0],
                             width: sf.width as u32,
                             height: sf.height as u32,
-                            colormap: colormap as u32,
-                            log_scale: u32::from(log_scale),
+                            colormap: *colormap as u32,
+                            log_scale: u32::from(*log_scale),
                             max_abs: peak_scale,
-                            db_floor,
+                            db_floor: *db_floor,
                             has_axis_coords: has_axis,
                             opacity: self.cut_opacity,
                         },
@@ -1212,13 +1272,48 @@ impl Viewport3D {
                         cut_payload,
                     },
                 );
-                ui.painter().with_clip_rect(rect).add(cb);
+                let painter = ui.painter().with_clip_rect(rect);
+                painter.add(cb);
 
-                ui.painter().text(
+                // Corner XYZ axis triad gizmo (bottom-right)
+                if rect.width() > 160.0 && rect.height() > 110.0 {
+                    let origin = Pos2::new(rect.right() - 36.0, rect.bottom() - 36.0);
+                    let len = 22.0;
+                    let axes: [(&str, [f32; 3], Color32); 3] = [
+                        ("X", [1.0, 0.0, 0.0], ERR),
+                        ("Y", [0.0, 1.0, 0.0], OK),
+                        ("Z", [0.0, 0.0, 1.0], Color32::from_rgb(0x4f, 0xc3, 0xf7)),
+                    ];
+                    for (lbl, dir, col) in axes {
+                        let sx = view[0][0] * dir[0] + view[1][0] * dir[1] + view[2][0] * dir[2];
+                        let sy = view[0][1] * dir[0] + view[1][1] * dir[1] + view[2][1] * dir[2];
+                        let tip = Pos2::new(origin.x + sx * len, origin.y - sy * len);
+                        painter.line_segment([origin, tip], Stroke::new(1.8, col));
+                        painter.text(
+                            Pos2::new(origin.x + sx * (len + 8.0), origin.y - sy * (len + 8.0)),
+                            egui::Align2::CENTER_CENTER,
+                            lbl,
+                            egui::FontId::monospace(9.5),
+                            col,
+                        );
+                    }
+                }
+
+                let mut hint = String::from("LMB: ORBIT | RMB: PAN | SCROLL: ZOOM | 0/7/1/F: CAM");
+                if let Some(g) = &self.grid {
+                    let (bmin, bmax) = g.bounds();
+                    hint.push_str(&format!(
+                        "  |  {:.1}x{:.1}x{:.1} mm",
+                        (bmax[0] - bmin[0]) * 1e3,
+                        (bmax[1] - bmin[1]) * 1e3,
+                        (bmax[2] - bmin[2]) * 1e3,
+                    ));
+                }
+                painter.text(
                     rect.left_bottom() + Vec2::new(8.0, -8.0),
                     egui::Align2::LEFT_BOTTOM,
-                    "LMB: ORBIT | RMB: PAN | SCROLL: ZOOM",
-                    egui::FontId::monospace(10.5),
+                    hint,
+                    egui::FontId::monospace(10.0),
                     TEXT_MUTED,
                 );
             });
