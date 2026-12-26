@@ -270,7 +270,7 @@ impl ProjectsHub {
                             ((usable_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
                                 .floor()
                                 .max(260.0);
-                        let card_h = 152.0;
+                        let card_h = 166.0;
                         let inner_pad = 12.0;
                         let inner_w = (card_w - inner_pad * 2.0).max(180.0);
 

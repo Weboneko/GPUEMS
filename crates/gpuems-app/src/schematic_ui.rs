@@ -479,16 +479,19 @@ impl SchematicWorkspace {
             self.delete_selected();
         }
 
-        // Proportional 3-pane split so center Schematic Canvas ALWAYS keeps generous ~50% width
+        // Proportional 3-pane split with dynamic max bounds so resizing from fullscreen -> windowed never crushes center
         let total_w = ui.available_width();
         let left_default = (total_w * 0.20).clamp(245.0, 295.0);
+        let left_max = (total_w * 0.30).max(245.0);
         let right_default = (total_w * 0.30).clamp(280.0, 440.0);
+        let right_max = (total_w * 0.38).max(260.0);
 
         // Left Panel: Visual Component Palette + Tabbed Inspector / Substrate / LineCalc
         egui::Panel::left("qucs_left_dock")
             .resizable(true)
             .default_size(left_default)
             .min_size(230.0)
+            .max_size(left_max)
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(4)))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
@@ -504,6 +507,7 @@ impl SchematicWorkspace {
             .resizable(true)
             .default_size(right_default)
             .min_size(240.0)
+            .max_size(right_max)
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(4)))
             .show(ui, |ui| {
                 let hdr = format!("FAST RF  {:.2} ms", self.fast_ms);

@@ -4,7 +4,8 @@ use eframe::egui::{
 use gpuems_openems::SParamMatrix;
 
 use crate::theme::{
-    ACCENT, BG, BG_DARK, BORDER, OK, TEXT, TEXT_MUTED, full_width_bar, toggle_button,
+    ACCENT, BG, BG_DARK, BORDER, OK, TEXT, TEXT_MUTED, full_width_bar, left_truncated_label,
+    toggle_button,
 };
 
 const TRACE_COLORS: &[Color32] = &[
@@ -122,30 +123,7 @@ impl SParamPlotView {
                 if let Some(m) = matrix {
                     let col = self.excited_col.min(m.num_ports.saturating_sub(1));
                     self.excited_col = col;
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!(
-                            "{}P | {:.2}-{:.2} GHz",
-                            m.num_ports,
-                            m.freqs_hz.first().copied().unwrap_or(0.0) * 1e-9,
-                            m.freqs_hz.last().copied().unwrap_or(0.0) * 1e-9,
-                        ))
-                        .color(TEXT_MUTED)
-                        .small(),
-                    );
-                    if let Some((_, f_hz, dip_db)) = Self::reflection_dip(m, col) {
-                        let dip_col = if dip_db <= -10.0 { OK } else { ACCENT };
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!(
-                                "min S{p},{p} {dip_db:.1} dB @ {:.2}G",
-                                f_hz * 1e-9,
-                                p = col + 1,
-                            ))
-                            .color(dip_col)
-                            .small(),
-                        );
-                    }
+                    // Lay out right-aligned controls FIRST so left/middle metadata truncates cleanly and never collides
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button("DISPLAY", |ui| {
                             ui.checkbox(&mut self.show_smith, "Smith Chart");
@@ -189,6 +167,28 @@ impl SParamPlotView {
                                     }
                                 });
                         }
+                        let mut summary = format!(
+                            "{}P | {:.2}-{:.2}G",
+                            m.num_ports,
+                            m.freqs_hz.first().copied().unwrap_or(0.0) * 1e-9,
+                            m.freqs_hz.last().copied().unwrap_or(0.0) * 1e-9,
+                        );
+                        let mut col_txt = TEXT_MUTED;
+                        if let Some((_, f_hz, dip_db)) = Self::reflection_dip(m, col) {
+                            summary.push_str(&format!(
+                                " | min S{p},{p} {dip_db:.1}dB @ {:.2}G",
+                                f_hz * 1e-9,
+                                p = col + 1,
+                            ));
+                            col_txt = if dip_db <= -10.0 { OK } else { ACCENT };
+                        }
+                        let meta_w = (ui.available_width() - 6.0).max(40.0);
+                        left_truncated_label(
+                            ui,
+                            meta_w,
+                            RichText::new(&summary).color(col_txt).small(),
+                        )
+                        .on_hover_text(&summary);
                     });
                 }
             });
