@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use gpuems_core::{BackendChoice, ProjectFile, ProjectMode, SceneSpec};
 use gpuems_gpu::{BackendInfo, FarFieldPattern, StepStats};
 use gpuems_lua::eval_scene_named;
@@ -15,7 +15,12 @@ use crate::plots::{SParamPlotView, farfield_polar_ui};
 use crate::preview_worker::PreviewWorker;
 use crate::projects_ui::{ProjectHubAction, ProjectsHub};
 use crate::schematic_ui::{SchematicAction, SchematicWorkspace};
-use crate::theme::{ACCENT, BG, BG_DARK, BORDER, OK, TEXT, TEXT_MUTED, accent_button, apply_theme};
+use crate::settings_ui::{DefaultEmTab, SettingsContext, SettingsModal, SettingsTab};
+use crate::theme::{
+    ACCENT, BG, BG_DARK, BG_ELEVATED, BORDER, OK, TEXT, TEXT_MUTED, apply_theme,
+    clean_display_path, full_width_bar, left_truncated_label, menu_bar_button, primary_button,
+    subtle_button, tab_button, toggle_button,
+};
 use crate::viewport::{FieldSliceGpuState, FieldViewport};
 use crate::viewport3d::{Scene3DGpuState, Viewport3D};
 use crate::worker::{SolverWorker, WorkerCmd, WorkerEvent};
@@ -30,16 +35,18 @@ enum AppMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewTab {
-    Slice2D,
     View3D,
-    FarField,
+    Slice2D,
     SParams,
+    FarField,
 }
 
 pub struct GpuemsApp {
     mode: AppMode,
     workspace: WorkspaceManager,
     projects_hub: ProjectsHub,
+    settings: SettingsModal,
+    default_em_tab: DefaultEmTab,
 
     project: ProjectFile,
     project_path: Option<PathBuf>,
@@ -47,7 +54,9 @@ pub struct GpuemsApp {
     active_script_rel: String,
     backend: BackendChoice,
     running: bool,
+    sim_finished: bool,
     preview_tab: PreviewTab,
+    show_editor: bool,
 
     schematic_ws: SchematicWorkspace,
     editor: LuauEditor,
@@ -103,13 +112,17 @@ impl GpuemsApp {
             mode: AppMode::Projects,
             workspace,
             projects_hub: ProjectsHub::default(),
+            settings: SettingsModal::default(),
+            default_em_tab: DefaultEmTab::View3D,
             project,
             project_path: None,
             active_variant: 0,
             active_script_rel: "scene.luau".into(),
             backend: BackendChoice::Cuda,
             running: false,
-            preview_tab: PreviewTab::Slice2D,
+            sim_finished: false,
+            preview_tab: PreviewTab::View3D,
+            show_editor: true,
             schematic_ws: SchematicWorkspace::default(),
             editor: LuauEditor::new(BLANK_LUAU_SCRIPT.to_owned(), "scene.luau"),
             viewport: FieldViewport::default(),
@@ -147,6 +160,7 @@ impl GpuemsApp {
         self.editor.clear_error();
         self.pending_preview_since = None;
         self.last_editor_rev = self.editor.revision;
+        self.sim_finished = false;
         match eval_scene_named(&self.editor.source, &self.editor.file_label) {
             Ok(eval) => {
                 self.scene_needs_gpu_compile = false;
@@ -164,6 +178,24 @@ impl GpuemsApp {
                 self.editor.set_error(err.line(), msg.clone());
                 self.console.push(LogLevel::Error, msg);
             }
+        }
+    }
+
+    fn trigger_run_toggle(&mut self) {
+        if self.running {
+            self.running = false;
+            self.worker.send(WorkerCmd::SetRunning(false));
+        } else if self.scene_needs_gpu_compile {
+            self.compile_and_load(true);
+        } else if self.sim_finished {
+            self.sim_finished = false;
+            self.last_stats = None;
+            self.worker.send(WorkerCmd::Reset);
+            self.running = true;
+            self.worker.send(WorkerCmd::SetRunning(true));
+        } else {
+            self.running = true;
+            self.worker.send(WorkerCmd::SetRunning(true));
         }
     }
 
@@ -260,7 +292,7 @@ impl GpuemsApp {
             Err(e) => {
                 self.console.push(
                     LogLevel::Error,
-                    format!("Failed to load project {}: {e}", path.display()),
+                    format!("Failed to load project {}: {e}", clean_display_path(path)),
                 );
                 return;
             }
@@ -278,7 +310,10 @@ impl GpuemsApp {
             Err(e) => {
                 self.console.push(
                     LogLevel::Error,
-                    format!("Failed to read script {}: {e}", script_path.display()),
+                    format!(
+                        "Failed to read script {}: {e}",
+                        clean_display_path(&script_path)
+                    ),
                 );
                 return;
             }
@@ -295,7 +330,10 @@ impl GpuemsApp {
                 Some(sch) => self.schematic_ws.load_schematic(sch),
                 None => self.console.push(
                     LogLevel::Warn,
-                    format!("Could not parse schematic {}", sch_path.display()),
+                    format!(
+                        "Could not parse schematic {}",
+                        clean_display_path(&sch_path)
+                    ),
                 ),
             }
         } else {
@@ -310,6 +348,11 @@ impl GpuemsApp {
         self.active_script_rel = script_rel.clone();
         self.editor.set_source(src, script_rel);
         self.running = false;
+        self.sim_finished = false;
+        self.preview_tab = match self.default_em_tab {
+            DefaultEmTab::View3D => PreviewTab::View3D,
+            DefaultEmTab::Slice2D => PreviewTab::Slice2D,
+        };
         self.schematic_ws
             .set_project_parts_dir(Some(proj.resolve_parts_dir(path)));
 
@@ -319,7 +362,11 @@ impl GpuemsApp {
         };
         self.console.push(
             LogLevel::Info,
-            format!("Opened project '{}' ({})", proj.name, path.display()),
+            format!(
+                "Opened project '{}' ({})",
+                proj.name,
+                clean_display_path(path)
+            ),
         );
         self.project = proj;
         self.project_path = Some(path.to_path_buf());
@@ -342,6 +389,7 @@ impl GpuemsApp {
                 self.active_script_rel = variant.script.clone();
                 self.editor.set_source(src, variant.script);
                 self.running = false;
+                self.sim_finished = false;
                 self.console.push(
                     LogLevel::Info,
                     format!("Switched to variant '{}'", variant.label),
@@ -354,7 +402,7 @@ impl GpuemsApp {
                     format!(
                         "Failed to load variant '{}' ({}): {e}",
                         variant.label,
-                        script_path.display()
+                        clean_display_path(&script_path)
                     ),
                 );
             }
@@ -425,7 +473,7 @@ impl GpuemsApp {
         self.workspace.record_recent(&target);
         self.console.push(
             LogLevel::Info,
-            format!("Saved project -> {}", target.display()),
+            format!("Saved project -> {}", clean_display_path(&target)),
         );
     }
 
@@ -445,7 +493,7 @@ impl GpuemsApp {
         match gpuems_openems::export_csx_xml(scene, &path) {
             Ok(()) => self.console.push(
                 LogLevel::Info,
-                format!("Exported OpenEMS CSX XML -> {}", path.display()),
+                format!("Exported OpenEMS CSX XML -> {}", clean_display_path(&path)),
             ),
             Err(e) => self
                 .console
@@ -484,7 +532,10 @@ impl GpuemsApp {
             match mat.export_file(&path) {
                 Ok(()) => self.console.push(
                     LogLevel::Info,
-                    format!("Exported analytical Touchstone -> {}", path.display()),
+                    format!(
+                        "Exported analytical Touchstone -> {}",
+                        clean_display_path(&path)
+                    ),
                 ),
                 Err(e) => self
                     .console
@@ -577,7 +628,7 @@ impl GpuemsApp {
                         data.top_copper.len(),
                         data.vias.len(),
                         data.ports.len(),
-                        path.display()
+                        clean_display_path(&path)
                     ),
                 ),
                 Err(e) => self
@@ -607,7 +658,7 @@ impl GpuemsApp {
                         files.len(),
                         data.top_copper.len(),
                         data.vias.len(),
-                        dir.display()
+                        clean_display_path(&dir)
                     ),
                 ),
                 Err(e) => self
@@ -641,6 +692,7 @@ impl GpuemsApp {
                     self.sparam_matrix = None;
                     self.farfield_pattern = None;
                     self.running = auto_run;
+                    self.sim_finished = false;
                     latest_frame = None;
                     latest_slice_only = None;
                 }
@@ -662,6 +714,7 @@ impl GpuemsApp {
                 }
                 WorkerEvent::Finished => {
                     self.running = false;
+                    self.sim_finished = true;
                 }
             }
         }
@@ -692,79 +745,119 @@ impl GpuemsApp {
         }
     }
 
-    fn top_toolbar(&mut self, ui: &mut egui::Ui) {
+    /// Standard desktop menu bar (`File | Edit | View | Solver | Settings`) + Mode tabs.
+    /// Zero execution/transport buttons here — those belong inside the workspaces they control.
+    fn top_menu_bar(&mut self, ui: &mut egui::Ui) {
         Frame::new()
-            .fill(BG)
+            .fill(BG_DARK)
             .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(CornerRadius::ZERO)
-            .inner_margin(Margin::symmetric(8, 4))
+            .inner_margin(Margin::symmetric(8, 3))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("GPUEMS")
                             .color(ACCENT)
                             .family(egui::FontFamily::Name("bold".into()))
-                            .size(14.5),
+                            .size(13.5),
                     );
-                    ui.separator();
+                    ui.add_space(6.0);
 
-                    // Compact menu dropdowns (zero topbar clutter)
                     let mut open_recent: Option<PathBuf> = None;
                     let mut do_open_dialog = false;
                     let mut do_save = false;
                     let mut do_save_as = false;
                     let mut do_new_project = false;
+                    let mut do_export_snp = false;
+                    let mut do_export_csx = false;
+                    let mut do_export_vtr = false;
+                    let mut do_export_fast_snp = false;
+                    let mut do_export_kicad = false;
+                    let mut do_export_gerber = false;
+                    let mut backend_changed = false;
 
-                    ui.menu_button("PROJECT", |ui| {
-                        if ui.button("Projects Hub  [Ctrl+Shift+P]").clicked() {
+                    // FILE menu
+                    menu_bar_button(ui, "File", |ui| {
+                        if ui.button("Projects Hub          Ctrl+Shift+P").clicked() {
                             self.mode = AppMode::Projects;
                             self.workspace.rescan();
                             ui.close();
                         }
-                        if ui.button("New Blank Project...").clicked() {
+                        if ui.button("New Project...").clicked() {
                             do_new_project = true;
                             ui.close();
                         }
-                        if ui.button("Open Project...  [Ctrl+O]").clicked() {
+                        if ui.button("Open Project...             Ctrl+O").clicked() {
                             do_open_dialog = true;
                             ui.close();
                         }
+                        if !self.workspace.recent_projects.is_empty() {
+                            ui.menu_button("Open Recent", |ui| {
+                                for p in self.workspace.recent_projects.iter().take(8) {
+                                    let lbl = p
+                                        .parent()
+                                        .and_then(|d| d.file_name())
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("project");
+                                    if ui
+                                        .button(lbl)
+                                        .on_hover_text(clean_display_path(p))
+                                        .clicked()
+                                    {
+                                        open_recent = Some(p.clone());
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
                         ui.separator();
-                        if ui.button("Save Project  [Ctrl+S]").clicked() {
+                        if ui.button("Save Project                Ctrl+S").clicked() {
                             do_save = true;
                             ui.close();
                         }
-                        if ui.button("Save Project As...  [Ctrl+Shift+S]").clicked() {
+                        if ui.button("Save Project As...    Ctrl+Shift+S").clicked() {
                             do_save_as = true;
                             ui.close();
                         }
-                        if !self.workspace.recent_projects.is_empty() {
-                            ui.separator();
-                            ui.label(RichText::new("RECENT").color(TEXT_MUTED).small());
-                            for p in self.workspace.recent_projects.iter().take(6) {
-                                let lbl = p
-                                    .parent()
-                                    .and_then(|d| d.file_name())
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("project");
-                                if ui
-                                    .button(lbl)
-                                    .on_hover_text(p.display().to_string())
-                                    .clicked()
-                                {
-                                    open_recent = Some(p.clone());
-                                    ui.close();
-                                }
+                        ui.separator();
+                        ui.menu_button("Export", |ui| {
+                            if ui.button("3D EM Touchstone (.sNp)...").clicked() {
+                                do_export_snp = true;
+                                ui.close();
                             }
-                        }
+                            if ui.button("OpenEMS CSX XML (.xml)...").clicked() {
+                                do_export_csx = true;
+                                ui.close();
+                            }
+                            if ui.button("VTK Field Volume (.vtr)...").clicked() {
+                                do_export_vtr = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("KiCad PCB (.kicad_pcb)...").clicked() {
+                                do_export_kicad = true;
+                                ui.close();
+                            }
+                            if ui.button("Gerber + Drill Package (Folder)...").clicked() {
+                                do_export_gerber = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Schematic Analytical (.sNp)...").clicked() {
+                                do_export_fast_snp = true;
+                                ui.close();
+                            }
+                        });
                     });
 
-                    ui.menu_button("EDIT", |ui| match self.mode {
+                    // EDIT menu
+                    menu_bar_button(ui, "Edit", |ui| match self.mode {
                         AppMode::Em3D => {
                             if ui
                                 .add_enabled(
                                     self.editor.can_undo(),
-                                    egui::Button::new("Undo  [Ctrl+Z]"),
+                                    egui::Button::new("Undo                     Ctrl+Z"),
                                 )
                                 .clicked()
                             {
@@ -774,16 +867,11 @@ impl GpuemsApp {
                             if ui
                                 .add_enabled(
                                     self.editor.can_redo(),
-                                    egui::Button::new("Redo  [Ctrl+Shift+Z]"),
+                                    egui::Button::new("Redo               Ctrl+Shift+Z"),
                                 )
                                 .clicked()
                             {
                                 self.editor.redo();
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Compile + Load  [Ctrl+Enter]").clicked() {
-                                self.compile_and_load(true);
                                 ui.close();
                             }
                         }
@@ -791,7 +879,7 @@ impl GpuemsApp {
                             if ui
                                 .add_enabled(
                                     self.schematic_ws.can_undo(),
-                                    egui::Button::new("Undo  [Ctrl+Z]"),
+                                    egui::Button::new("Undo                     Ctrl+Z"),
                                 )
                                 .clicked()
                             {
@@ -801,7 +889,7 @@ impl GpuemsApp {
                             if ui
                                 .add_enabled(
                                     self.schematic_ws.can_redo(),
-                                    egui::Button::new("Redo  [Ctrl+Shift+Z]"),
+                                    egui::Button::new("Redo               Ctrl+Shift+Z"),
                                 )
                                 .clicked()
                             {
@@ -809,14 +897,15 @@ impl GpuemsApp {
                                 ui.close();
                             }
                             ui.separator();
-                            if ui.button("Rotate Selected 90°  [R]").clicked() {
+                            if ui.button("Rotate Selected 90°           R").clicked() {
                                 self.schematic_ws.rotate_selected();
                                 ui.close();
                             }
-                            if ui.button("Delete Selected  [Del]").clicked() {
+                            if ui.button("Delete Selected             Del").clicked() {
                                 self.schematic_ws.delete_selected();
                                 ui.close();
                             }
+                            ui.separator();
                             if ui.button("Clear Schematic").clicked() {
                                 self.schematic_ws.clear_schematic();
                                 ui.close();
@@ -830,17 +919,136 @@ impl GpuemsApp {
                         }
                     });
 
-                    let mut backend_changed = false;
-                    ui.menu_button(format!("SOLVER ({})", self.backend.label()), |ui| {
-                        ui.label(RichText::new("COMPUTE BACKEND").color(TEXT_MUTED).small());
-                        for b in BackendChoice::ALL {
-                            if ui.selectable_label(self.backend == b, b.label()).clicked() {
-                                if self.backend != b {
-                                    self.backend = b;
-                                    backend_changed = true;
+                    // VIEW menu (home for panels, overlays, camera presets, and plot options)
+                    menu_bar_button(ui, "View", |ui| match self.mode {
+                        AppMode::Em3D => {
+                            if ui
+                                .checkbox(&mut self.show_editor, "Luau Script Editor    Ctrl+B")
+                                .changed()
+                            {
+                                ui.close();
+                            }
+                            let mut show_console = !self.console.collapsed;
+                            if ui
+                                .checkbox(&mut show_console, "Simulation Console    Ctrl+J")
+                                .changed()
+                            {
+                                self.console.collapsed = !show_console;
+                                ui.close();
+                            }
+                            if ui
+                                .checkbox(&mut self.auto_preview, "Live 3D Auto-Preview")
+                                .changed()
+                            {
+                                if self.auto_preview && !self.running {
+                                    self.dispatch_preview();
                                 }
                                 ui.close();
                             }
+                            ui.separator();
+                            ui.menu_button("Camera (3D View)", |ui| {
+                                if ui.button("Isometric").clicked() {
+                                    self.viewport3d.yaw = 0.72;
+                                    self.viewport3d.pitch = 0.58;
+                                    self.viewport3d.target = [0.0; 3];
+                                    ui.close();
+                                }
+                                if ui.button("Top (XY)").clicked() {
+                                    self.viewport3d.yaw = 0.0;
+                                    self.viewport3d.pitch = 1.54;
+                                    self.viewport3d.target = [0.0; 3];
+                                    ui.close();
+                                }
+                                if ui.button("Front (XZ)").clicked() {
+                                    self.viewport3d.yaw = 0.0;
+                                    self.viewport3d.pitch = 0.05;
+                                    self.viewport3d.target = [0.0; 3];
+                                    ui.close();
+                                }
+                                if ui.button("Fit Scene").clicked() {
+                                    self.viewport3d.distance = 2.35;
+                                    self.viewport3d.target = [0.0; 3];
+                                    ui.close();
+                                }
+                            });
+                            ui.separator();
+                            ui.checkbox(&mut self.viewport3d.show_solid, "3D Solid Geometry");
+                            ui.checkbox(&mut self.viewport3d.show_wireframe, "3D Wireframe Box");
+                            ui.checkbox(&mut self.viewport3d.show_cut_plane, "3D Live Cut Plane");
+                            ui.checkbox(&mut self.viewport3d.show_farfield, "3D Radiation Lobe");
+                            ui.separator();
+                            ui.checkbox(&mut self.viewport.show_geometry, "2D Geometry Overlay");
+                            ui.checkbox(&mut self.viewport.show_grid, "2D Mesh Grid");
+                            ui.checkbox(&mut self.viewport.log_scale, "Logarithmic (dB) Scale");
+                            ui.checkbox(&mut self.sparam_plot.show_smith, "Smith Chart");
+                        }
+                        AppMode::Schematic => {
+                            let mut copper = self.schematic_ws.is_copper_view();
+                            if ui.checkbox(&mut copper, "2D Copper Layout View").changed() {
+                                self.schematic_ws.set_copper_view(copper);
+                                ui.close();
+                            }
+                            ui.checkbox(&mut self.schematic_ws.plot_view.show_smith, "Smith Chart");
+                            ui.checkbox(
+                                &mut self.schematic_ws.plot_view.show_minus10_db,
+                                "-10 dB Reference Line",
+                            );
+                        }
+                        AppMode::Projects => {
+                            if ui.button("Rescan Workspace Folders").clicked() {
+                                self.workspace.rescan();
+                                ui.close();
+                            }
+                        }
+                    });
+
+                    // SOLVER menu
+                    menu_bar_button(ui, "Solver", |ui| {
+                        ui.menu_button(
+                            format!("Compute Backend ({})", self.backend.label()),
+                            |ui| {
+                                for b in BackendChoice::ALL {
+                                    if ui.selectable_label(self.backend == b, b.label()).clicked() {
+                                        if self.backend != b {
+                                            self.backend = b;
+                                            backend_changed = true;
+                                        }
+                                        ui.close();
+                                    }
+                                }
+                            },
+                        );
+                        ui.separator();
+                        let run_lbl = if self.running {
+                            "Pause Simulation               F5"
+                        } else {
+                            "Run Simulation                 F5"
+                        };
+                        if ui.button(run_lbl).clicked() {
+                            self.mode = AppMode::Em3D;
+                            self.trigger_run_toggle();
+                            ui.close();
+                        }
+                        if ui.button("Step Once").clicked() {
+                            self.mode = AppMode::Em3D;
+                            self.running = false;
+                            if self.scene_needs_gpu_compile {
+                                self.compile_and_load(false);
+                            }
+                            self.worker.send(WorkerCmd::StepOnce);
+                            ui.close();
+                        }
+                        if ui.button("Reset Fields").clicked() {
+                            self.running = false;
+                            self.sim_finished = false;
+                            self.last_stats = None;
+                            self.worker.send(WorkerCmd::Reset);
+                            ui.close();
+                        }
+                        if ui.button("Rebuild Scene          Ctrl+Enter").clicked() {
+                            self.mode = AppMode::Em3D;
+                            self.compile_and_load(true);
+                            ui.close();
                         }
                         ui.separator();
                         if ui.button("Sweep All Ports (Full S-Matrix)").clicked() {
@@ -866,38 +1074,65 @@ impl GpuemsApp {
                         }
                     });
 
-                    let mut do_export_snp = false;
-                    let mut do_export_csx = false;
-                    let mut do_export_vtr = false;
-                    let mut do_export_fast_snp = false;
-                    let mut do_export_kicad = false;
-                    let mut do_export_gerber = false;
-                    ui.menu_button("EXPORT", |ui| {
-                        if ui.button("3D EM Touchstone (.sNp)...").clicked() {
-                            do_export_snp = true;
-                            ui.close();
+                    // Direct frameless Settings trigger (Ctrl+,)
+                    let settings_btn = ui.add(
+                        egui::Button::new(RichText::new("Settings").color(if self.settings.open {
+                            ACCENT
+                        } else {
+                            TEXT
+                        }))
+                        .fill(if self.settings.open {
+                            BG_ELEVATED
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::ZERO),
+                    );
+                    if settings_btn
+                        .on_hover_text("Preferences, Compute Backend & Workspace Folders (Ctrl+,)")
+                        .clicked()
+                    {
+                        self.settings.open = !self.settings.open;
+                    }
+
+                    ui.separator();
+
+                    // Top-level workspace tabs (clean bottom-bar tabs, never solid orange)
+                    if tab_button(ui, "PROJECTS", self.mode == AppMode::Projects)
+                        .on_hover_text("Ctrl+1")
+                        .clicked()
+                    {
+                        self.mode = AppMode::Projects;
+                        self.workspace.rescan();
+                    }
+                    if tab_button(ui, "SCHEMATIC", self.mode == AppMode::Schematic)
+                        .on_hover_text("Ctrl+2")
+                        .clicked()
+                    {
+                        self.mode = AppMode::Schematic;
+                    }
+                    if tab_button(ui, "3D EM", self.mode == AppMode::Em3D)
+                        .on_hover_text("Ctrl+3")
+                        .clicked()
+                    {
+                        self.mode = AppMode::Em3D;
+                    }
+
+                    // Right-aligned quiet status indicators only (backend badge + dirty save chip)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if subtle_button(ui, self.backend.label())
+                            .on_hover_text("Compute backend — click to change in Settings")
+                            .clicked()
+                        {
+                            self.settings.open_on(SettingsTab::Solver);
                         }
-                        if ui.button("OpenEMS CSX XML (.xml)...").clicked() {
-                            do_export_csx = true;
-                            ui.close();
-                        }
-                        if ui.button("VTK Field Volume (.vtr)...").clicked() {
-                            do_export_vtr = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("KiCad PCB (.kicad_pcb)...").clicked() {
-                            do_export_kicad = true;
-                            ui.close();
-                        }
-                        if ui.button("Gerber + Drill Package (Folder)...").clicked() {
-                            do_export_gerber = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Schematic Analytical (.sNp)...").clicked() {
-                            do_export_fast_snp = true;
-                            ui.close();
+                        if (self.editor.dirty || self.schematic_ws.modified)
+                            && toggle_button(ui, "* SAVE", true)
+                                .on_hover_text("Unsaved changes — click or press Ctrl+S to save")
+                                .clicked()
+                        {
+                            do_save = true;
                         }
                     });
 
@@ -941,63 +1176,6 @@ impl GpuemsApp {
                     if do_export_gerber {
                         self.export_gerber_dialog();
                     }
-
-                    ui.separator();
-
-                    // Top-level mode switch
-                    if accent_button(ui, "PROJECTS", self.mode == AppMode::Projects).clicked() {
-                        self.mode = AppMode::Projects;
-                        self.workspace.rescan();
-                    }
-                    if accent_button(ui, "SCHEMATIC", self.mode == AppMode::Schematic).clicked() {
-                        self.mode = AppMode::Schematic;
-                    }
-                    if accent_button(ui, "3D EM", self.mode == AppMode::Em3D).clicked() {
-                        self.mode = AppMode::Em3D;
-                    }
-
-                    // Right-aligned compact transport only (telemetry lives in bottom status bar!)
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| match self.mode {
-                            AppMode::Em3D => {
-                                if accent_button(ui, "RESET", false).clicked() {
-                                    self.running = false;
-                                    self.last_stats = None;
-                                    self.worker.send(WorkerCmd::Reset);
-                                }
-                                if accent_button(ui, "STEP", false).clicked() {
-                                    self.running = false;
-                                    if self.scene_needs_gpu_compile {
-                                        self.compile_and_load(false);
-                                    }
-                                    self.worker.send(WorkerCmd::StepOnce);
-                                }
-                                let run_label = if self.running { "PAUSE" } else { "RUN" };
-                                if accent_button(ui, run_label, self.running).clicked() {
-                                    if !self.running && self.scene_needs_gpu_compile {
-                                        self.compile_and_load(true);
-                                    } else {
-                                        self.running = !self.running;
-                                        self.worker.send(WorkerCmd::SetRunning(self.running));
-                                    }
-                                }
-                            }
-                            AppMode::Schematic => {
-                                if accent_button(ui, "COMPILE -> 3D EM", true).clicked() {
-                                    let act = self.schematic_ws.compile_action();
-                                    self.handle_schematic_action(act);
-                                }
-                            }
-                            AppMode::Projects => {
-                                if accent_button(ui, "+ NEW PROJECT", false).clicked() {
-                                    self.projects_hub.open_new_project_form(
-                                        self.workspace.workspace_dirs.first().cloned(),
-                                    );
-                                }
-                            }
-                        },
-                    );
                 });
             });
     }
@@ -1009,82 +1187,77 @@ impl GpuemsApp {
             .corner_radius(CornerRadius::ZERO)
             .inner_margin(Margin::symmetric(8, 3))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.set_min_width(ui.available_width());
+                // Render right-aligned telemetry FIRST so the left project label claims the exact remaining width
+                // without ever overlapping or centering!
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match self.mode {
+                        AppMode::Em3D => {
+                            if let Some(st) = &self.last_stats {
+                                let speed = if st.mcells_per_sec >= 1000.0 {
+                                    format!("{:.2} GC/s", st.mcells_per_sec / 1000.0)
+                                } else {
+                                    format!("{:.1} MC/s", st.mcells_per_sec)
+                                };
+                                ui.label(RichText::new(speed).color(OK).small());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "STEP {:>5} | {:>6.2} ns | {:>5.1} dB",
+                                        st.step,
+                                        st.sim_time_s * 1e9,
+                                        st.energy_db,
+                                    ))
+                                    .color(TEXT)
+                                    .small(),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(format!("READY | dt={:.3} ps", self.dt_ps))
+                                        .color(TEXT_MUTED)
+                                        .small(),
+                                );
+                            }
+                        }
+                        AppMode::Schematic => {
+                            ui.label(
+                                RichText::new(self.schematic_ws.status_summary())
+                                    .color(OK)
+                                    .small(),
+                            );
+                        }
+                        AppMode::Projects => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} projects | {} folders",
+                                    self.workspace.cards.len(),
+                                    self.workspace.workspace_dirs.len()
+                                ))
+                                .color(TEXT_MUTED)
+                                .small(),
+                            );
+                        }
+                    }
+
+                    ui.add_space(8.0);
                     let dirty_mark = if self.editor.dirty || self.schematic_ws.modified {
                         "*"
                     } else {
                         ""
                     };
-                    let left_reserve = 330.0;
-                    let left_w = (ui.available_width() - left_reserve).max(120.0);
-                    let mut left_txt = format!("PROJECT: {}{}", self.project.name, dirty_mark);
+                    let mut left_txt = format!("{}{}", self.project.name, dirty_mark);
                     if let Some(v) = self.project.variants.get(self.active_variant) {
                         left_txt.push_str(&format!("  [{}]", v.label));
                     }
                     if let Some(info) = &self.backend_info {
-                        left_txt.push_str(&format!(
-                            "  |  {}: {}",
-                            self.backend.label(),
-                            info.device_name
-                        ));
+                        left_txt.push_str(&format!("  |  {}", info.device_name));
                     }
-                    ui.add_sized(
-                        [left_w, 16.0],
-                        egui::Label::new(RichText::new(&left_txt).color(ACCENT).small())
-                            .truncate()
-                            .halign(egui::Align::LEFT),
+                    let left_w = ui.available_width().max(60.0);
+                    left_truncated_label(
+                        ui,
+                        left_w,
+                        RichText::new(&left_txt).color(ACCENT).small(),
                     )
                     .on_hover_text(&left_txt);
-
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| match self.mode {
-                            AppMode::Em3D => {
-                                if let Some(st) = &self.last_stats {
-                                    let speed = if st.mcells_per_sec >= 1000.0 {
-                                        format!("{:.2} GC/s", st.mcells_per_sec / 1000.0)
-                                    } else {
-                                        format!("{:.1} MC/s", st.mcells_per_sec)
-                                    };
-                                    ui.label(RichText::new(speed).color(OK).small());
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "STEP {:>5} | {:>6.2} ns | {:>5.1} dB",
-                                            st.step,
-                                            st.sim_time_s * 1e9,
-                                            st.energy_db,
-                                        ))
-                                        .color(TEXT)
-                                        .small(),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new(format!("READY | dt={:.3} ps", self.dt_ps))
-                                            .color(TEXT_MUTED)
-                                            .small(),
-                                    );
-                                }
-                            }
-                            AppMode::Schematic => {
-                                ui.label(
-                                    RichText::new(self.schematic_ws.status_summary())
-                                        .color(OK)
-                                        .small(),
-                                );
-                            }
-                            AppMode::Projects => {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} workspace projects | {} folders",
-                                        self.workspace.cards.len(),
-                                        self.workspace.workspace_dirs.len()
-                                    ))
-                                    .color(TEXT_MUTED)
-                                    .small(),
-                                );
-                            }
-                        },
-                    );
                 });
             });
     }
@@ -1097,7 +1270,20 @@ impl eframe::App for GpuemsApp {
         self.sync_live_telemetry();
 
         // Global shortcuts (most-specific Shift combos checked first)
-        let (ctrl_shift_s, ctrl_s, ctrl_o, ctrl_shift_p, ctrl_enter) = ui.input_mut(|i| {
+        let (
+            ctrl_shift_s,
+            ctrl_s,
+            ctrl_o,
+            ctrl_shift_p,
+            ctrl_enter,
+            f5,
+            ctrl_comma,
+            ctrl_1,
+            ctrl_2,
+            ctrl_3,
+            ctrl_b,
+            ctrl_j,
+        ) = ui.input_mut(|i| {
             let save_as = i.consume_key(
                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                 egui::Key::S,
@@ -1108,8 +1294,18 @@ impl eframe::App for GpuemsApp {
                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                 egui::Key::P,
             );
-            let run = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter);
-            (save_as, save, open, hub, run)
+            let run_enter = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter);
+            let run_f5 = i.consume_key(egui::Modifiers::NONE, egui::Key::F5);
+            let prefs = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma);
+            let m1 = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1);
+            let m2 = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num2);
+            let m3 = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num3);
+            let toggle_ed = i.consume_key(egui::Modifiers::COMMAND, egui::Key::B);
+            let toggle_con = i.consume_key(egui::Modifiers::COMMAND, egui::Key::J);
+            (
+                save_as, save, open, hub, run_enter, run_f5, prefs, m1, m2, m3, toggle_ed,
+                toggle_con,
+            )
         });
         if ctrl_shift_s {
             self.save_project(true);
@@ -1119,22 +1315,37 @@ impl eframe::App for GpuemsApp {
         if ctrl_o {
             self.open_project_dialog();
         }
-        if ctrl_shift_p {
+        if ctrl_shift_p || ctrl_1 {
             self.mode = AppMode::Projects;
             self.workspace.rescan();
+        } else if ctrl_2 {
+            self.mode = AppMode::Schematic;
+        } else if ctrl_3 {
+            self.mode = AppMode::Em3D;
+        }
+        if ctrl_comma {
+            self.settings.open = !self.settings.open;
+        }
+        if ctrl_b && self.mode == AppMode::Em3D {
+            self.show_editor = !self.show_editor;
+        }
+        if ctrl_j && self.mode == AppMode::Em3D {
+            self.console.collapsed = !self.console.collapsed;
         }
         if ctrl_enter && self.mode == AppMode::Em3D {
             self.compile_and_load(true);
+        } else if f5 && self.mode == AppMode::Em3D {
+            self.trigger_run_toggle();
         }
 
-        // Top Toolbar (Menus + Modes + Compact Transport)
+        // Top Application Menu Bar (Menus + Workspace Tabs + Quiet Status)
         egui::Panel::top("top_toolbar")
-            .frame(Frame::new().fill(BG).inner_margin(Margin::ZERO))
+            .frame(Frame::new().fill(BG_DARK).inner_margin(Margin::ZERO))
             .show(ui, |ui| {
-                self.top_toolbar(ui);
+                self.top_menu_bar(ui);
             });
 
-        // Dedicated Bottom Status Bar (Active Project + Solver Telemetry — never clips topbar)
+        // Dedicated Bottom Status Bar (Flush-Left Active Project + Flush-Right Telemetry)
         egui::Panel::bottom("bottom_status_bar")
             .frame(Frame::new().fill(BG_DARK).inner_margin(Margin::ZERO))
             .show(ui, |ui| {
@@ -1174,7 +1385,7 @@ impl eframe::App for GpuemsApp {
                         match self.workspace.duplicate_project(&src) {
                             Ok(copy_path) => self.console.push(
                                 LogLevel::Info,
-                                format!("Duplicated project -> {}", copy_path.display()),
+                                format!("Duplicated project -> {}", clean_display_path(&copy_path)),
                             ),
                             Err(e) => self.console.push(LogLevel::Error, e),
                         }
@@ -1186,131 +1397,149 @@ impl eframe::App for GpuemsApp {
                 self.handle_schematic_action(act);
             }
             AppMode::Em3D => {
-                // Left Pane: Luau Script Editor
-                let mut reload_triggered = false;
-                let mut switch_var = None;
-                let variants = self.project.variants.clone();
-                let active_var = self.active_variant;
-                egui::Panel::left("left_editor")
-                    .resizable(true)
-                    .default_size(500.0)
-                    .min_size(280.0)
-                    .frame(Frame::new().fill(BG).inner_margin(Margin::same(4)))
-                    .show(ui, |ui| {
-                        let (reload, picked) = self.editor.ui(ui, &variants, active_var);
-                        reload_triggered = reload;
-                        switch_var = picked;
-                    });
-                if let Some(idx) = switch_var {
-                    self.switch_variant(idx);
-                } else if reload_triggered {
-                    self.compile_and_load(true);
-                } else {
-                    self.tick_live_preview(ui.ctx());
+                // Left Pane: Collapsible Luau Script Editor (proportional default width)
+                if self.show_editor {
+                    let mut reload_triggered = false;
+                    let mut switch_var = None;
+                    let variants = self.project.variants.clone();
+                    let active_var = self.active_variant;
+                    let default_ed_w = (ui.available_width() * 0.34).clamp(300.0, 500.0);
+                    egui::Panel::left("left_editor")
+                        .resizable(true)
+                        .default_size(default_ed_w)
+                        .min_size(260.0)
+                        .frame(Frame::new().fill(BG).inner_margin(Margin::same(4)))
+                        .show(ui, |ui| {
+                            let (reload, picked) = self.editor.ui(ui, &variants, active_var);
+                            reload_triggered = reload;
+                            switch_var = picked;
+                        });
+                    if let Some(idx) = switch_var {
+                        self.switch_variant(idx);
+                    } else if reload_triggered {
+                        self.compile_and_load(true);
+                    } else {
+                        self.tick_live_preview(ui.ctx());
+                    }
                 }
 
-                // Right Pane: Top = wgpu Simulation Preview, Bottom = Console
+                // Right Pane: Top = wgpu Simulation Preview + Transport, Bottom = Collapsible Console
                 egui::CentralPanel::default()
                     .frame(Frame::new().fill(BG).inner_margin(Margin::same(4)))
                     .show(ui, |ui| {
-                        egui::Panel::bottom("right_console")
-                            .resizable(true)
-                            .default_size(200.0)
-                            .min_size(100.0)
-                            .frame(Frame::new().fill(BG).inner_margin(Margin::ZERO))
-                            .show(ui, |ui| {
-                                self.console.ui(ui);
-                            });
+                        if self.console.collapsed {
+                            egui::Panel::bottom("right_console_collapsed")
+                                .resizable(false)
+                                .exact_size(28.0)
+                                .frame(Frame::new().fill(BG).inner_margin(Margin::ZERO))
+                                .show(ui, |ui| {
+                                    self.console.ui(ui);
+                                });
+                        } else {
+                            egui::Panel::bottom("right_console")
+                                .resizable(true)
+                                .default_size(180.0)
+                                .min_size(100.0)
+                                .frame(Frame::new().fill(BG).inner_margin(Margin::ZERO))
+                                .show(ui, |ui| {
+                                    self.console.ui(ui);
+                                });
+                        }
 
                         egui::CentralPanel::default()
                             .frame(Frame::new().fill(BG).inner_margin(Margin::ZERO))
                             .show(ui, |ui| {
-                                // Preview tab switcher strip
-                                Frame::new()
-                                    .fill(BG)
-                                    .stroke(Stroke::new(1.0, BORDER))
-                                    .corner_radius(CornerRadius::ZERO)
-                                    .inner_margin(Margin::symmetric(8, 3))
-                                    .show(ui, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            if accent_button(
-                                                ui,
-                                                "2D SLICE",
-                                                self.preview_tab == PreviewTab::Slice2D,
-                                            )
-                                            .clicked()
-                                            {
-                                                self.preview_tab = PreviewTab::Slice2D;
-                                            }
-                                            if accent_button(
-                                                ui,
-                                                "3D VIEW",
-                                                self.preview_tab == PreviewTab::View3D,
-                                            )
-                                            .clicked()
-                                            {
-                                                self.preview_tab = PreviewTab::View3D;
-                                            }
-                                            if accent_button(
-                                                ui,
-                                                "FAR-FIELD",
-                                                self.preview_tab == PreviewTab::FarField,
-                                            )
-                                            .clicked()
-                                            {
-                                                self.preview_tab = PreviewTab::FarField;
-                                                self.worker.send(WorkerCmd::ComputeFarField);
-                                            }
-                                            if accent_button(
-                                                ui,
-                                                "S-PARAMS / SMITH",
-                                                self.preview_tab == PreviewTab::SParams,
-                                            )
-                                            .clicked()
-                                            {
-                                                self.preview_tab = PreviewTab::SParams;
-                                                self.worker.send(WorkerCmd::ComputeSParams);
-                                            }
-                                            if self.preview_tab == PreviewTab::FarField
-                                                && accent_button(ui, "COMPUTE NF2FF", false)
-                                                    .clicked()
-                                            {
-                                                self.worker.send(WorkerCmd::ComputeFarField);
-                                            }
-                                            if self.preview_tab == PreviewTab::SParams
-                                                && accent_button(ui, "REFRESH S(f)", false)
-                                                    .clicked()
-                                            {
-                                                self.worker.send(WorkerCmd::ComputeSParams);
-                                            }
-                                            ui.separator();
-                                            let live_lbl = if self.preview_in_flight {
-                                                "LIVE 3D..."
-                                            } else {
-                                                "LIVE 3D"
-                                            };
-                                            if accent_button(ui, live_lbl, self.auto_preview)
-                                                .on_hover_text("Automatically update 3D geometry preview as you edit Luau")
+                                // Unified Simulation Viewport Header: Tabs (left) + Transport (right)
+                                full_width_bar(ui, BG, Margin::symmetric(8, 3), |ui| {
+                                    ui.horizontal(|ui| {
+                                        if !self.show_editor
+                                            && subtle_button(ui, ">> LUAU")
+                                                .on_hover_text("Show Luau Script Editor (Ctrl+B)")
                                                 .clicked()
-                                            {
-                                                self.auto_preview = !self.auto_preview;
-                                                if self.auto_preview && !self.running {
-                                                    self.dispatch_preview();
+                                        {
+                                            self.show_editor = true;
+                                        }
+                                        if tab_button(
+                                            ui,
+                                            "3D VIEW",
+                                            self.preview_tab == PreviewTab::View3D,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.preview_tab = PreviewTab::View3D;
+                                        }
+                                        if tab_button(
+                                            ui,
+                                            "2D SLICE",
+                                            self.preview_tab == PreviewTab::Slice2D,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.preview_tab = PreviewTab::Slice2D;
+                                        }
+                                        if tab_button(
+                                            ui,
+                                            "S-PARAMS",
+                                            self.preview_tab == PreviewTab::SParams,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.preview_tab = PreviewTab::SParams;
+                                            self.worker.send(WorkerCmd::ComputeSParams);
+                                        }
+                                        if tab_button(
+                                            ui,
+                                            "FAR-FIELD",
+                                            self.preview_tab == PreviewTab::FarField,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.preview_tab = PreviewTab::FarField;
+                                            self.worker.send(WorkerCmd::ComputeFarField);
+                                        }
+
+                                        // Right-aligned simulation transport — lives directly on the simulation pane it controls
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if subtle_button(ui, "RESET")
+                                                    .on_hover_text("Reset fields to zero")
+                                                    .clicked()
+                                                {
+                                                    self.running = false;
+                                                    self.sim_finished = false;
+                                                    self.last_stats = None;
+                                                    self.worker.send(WorkerCmd::Reset);
                                                 }
-                                            }
-                                        });
+                                                if subtle_button(ui, "STEP")
+                                                    .on_hover_text("Advance one FDTD batch")
+                                                    .clicked()
+                                                {
+                                                    self.running = false;
+                                                    if self.scene_needs_gpu_compile {
+                                                        self.compile_and_load(false);
+                                                    }
+                                                    self.worker.send(WorkerCmd::StepOnce);
+                                                }
+                                                let run_lbl = if self.running {
+                                                    "PAUSE"
+                                                } else if self.sim_finished {
+                                                    "RE-RUN"
+                                                } else {
+                                                    "RUN"
+                                                };
+                                                if primary_button(ui, run_lbl)
+                                                    .on_hover_text("Run / Pause Simulation (F5)")
+                                                    .clicked()
+                                                {
+                                                    self.trigger_run_toggle();
+                                                }
+                                            },
+                                        );
                                     });
+                                });
 
                                 match self.preview_tab {
-                                    PreviewTab::Slice2D => {
-                                        if self.viewport.ui(ui) {
-                                            self.worker.send(WorkerCmd::SetSlice {
-                                                plane: self.viewport.plane,
-                                                index: self.viewport.slice_index,
-                                                quantity: self.viewport.quantity,
-                                            });
-                                        }
-                                    }
                                     PreviewTab::View3D => {
                                         let changed = self.viewport3d.ui(
                                             ui,
@@ -1331,8 +1560,14 @@ impl eframe::App for GpuemsApp {
                                             });
                                         }
                                     }
-                                    PreviewTab::FarField => {
-                                        farfield_polar_ui(ui, self.farfield_pattern.as_ref());
+                                    PreviewTab::Slice2D => {
+                                        if self.viewport.ui(ui) {
+                                            self.worker.send(WorkerCmd::SetSlice {
+                                                plane: self.viewport.plane,
+                                                index: self.viewport.slice_index,
+                                                quantity: self.viewport.quantity,
+                                            });
+                                        }
                                     }
                                     PreviewTab::SParams => {
                                         self.sparam_plot.ui(
@@ -1341,9 +1576,44 @@ impl eframe::App for GpuemsApp {
                                             "3D EM S-PARAMETERS",
                                         );
                                     }
+                                    PreviewTab::FarField => {
+                                        farfield_polar_ui(ui, self.farfield_pattern.as_ref());
+                                    }
                                 }
                             });
                     });
+            }
+        }
+
+        // Centralized Settings Modal (Ctrl+, or Top Menu -> Settings)
+        if self.settings.open {
+            let mut show_smith = self.sparam_plot.show_smith;
+            let mut show_m10 = self.sparam_plot.show_minus10_db;
+            let mut sc = SettingsContext {
+                backend: &mut self.backend,
+                openems: &mut self.project.openems,
+                default_em_tab: &mut self.default_em_tab,
+                colormap: &mut self.viewport.colormap,
+                log_scale: &mut self.viewport.log_scale,
+                db_floor: &mut self.viewport.db_floor,
+                cut_opacity: &mut self.viewport3d.cut_opacity,
+                show_smith: &mut show_smith,
+                show_minus10_db: &mut show_m10,
+                auto_preview: &mut self.auto_preview,
+                console_auto_scroll: &mut self.console.auto_scroll,
+                workspace: &mut self.workspace,
+            };
+            let outcome = self.settings.ui(ui.ctx(), &mut sc);
+            self.sparam_plot.show_smith = show_smith;
+            self.schematic_ws.plot_view.show_smith = show_smith;
+            self.sparam_plot.show_minus10_db = show_m10;
+            self.schematic_ws.plot_view.show_minus10_db = show_m10;
+            if outcome.backend_changed.is_some() {
+                self.running = false;
+                self.compile_and_load(false);
+            }
+            if outcome.openems_changed {
+                self.editor.dirty = true;
             }
         }
     }

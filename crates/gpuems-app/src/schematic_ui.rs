@@ -97,7 +97,7 @@ pub struct SchematicWorkspace {
     fast_sparam: SParamMatrix,
     fast_ms: f64,
     layout_preview: PhysicalLayout,
-    plot_view: SParamPlotView,
+    pub plot_view: SParamPlotView,
     dirty: bool,
 }
 
@@ -363,6 +363,18 @@ impl SchematicWorkspace {
         self.pending_drag_undo = None;
         self.modified = false;
         self.recompute_fast();
+    }
+
+    pub fn is_copper_view(&self) -> bool {
+        self.canvas_view == CanvasView::CopperLayout
+    }
+
+    pub fn set_copper_view(&mut self, copper: bool) {
+        self.canvas_view = if copper {
+            CanvasView::CopperLayout
+        } else {
+            CanvasView::Schematic
+        };
     }
 
     pub fn fast_sparam(&self) -> &SParamMatrix {

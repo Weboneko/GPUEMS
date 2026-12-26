@@ -22,6 +22,7 @@ pub struct SParamPlotView {
     pub min_db: f32,
     pub max_db: f32,
     pub show_smith: bool,
+    pub show_minus10_db: bool,
     pub max_traces: usize,
 }
 
@@ -32,6 +33,7 @@ impl Default for SParamPlotView {
             min_db: -50.0,
             max_db: 0.0,
             show_smith: true,
+            show_minus10_db: true,
             max_traces: 8,
         }
     }

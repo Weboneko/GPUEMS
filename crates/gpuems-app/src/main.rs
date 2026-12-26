@@ -8,6 +8,7 @@ mod plots;
 mod preview_worker;
 mod projects_ui;
 mod schematic_ui;
+mod settings_ui;
 mod theme;
 mod viewport;
 mod viewport3d;
