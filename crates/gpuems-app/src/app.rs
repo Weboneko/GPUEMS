@@ -1362,6 +1362,9 @@ impl eframe::App for GpuemsApp {
                     ProjectHubAction::None => {}
                     ProjectHubAction::OpenProject(path) => self.open_project_path(&path),
                     ProjectHubAction::OpenProjectDialog => self.open_project_dialog(),
+                    ProjectHubAction::OpenWorkspaceSettings => {
+                        self.settings.open_on(SettingsTab::Workspace);
+                    }
                     ProjectHubAction::CreateBlankProject {
                         parent_dir,
                         name,

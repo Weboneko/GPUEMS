@@ -238,11 +238,6 @@ pub fn menu_bar_button<R>(
     });
 }
 
-/// Backward-compatible helper mapped to the cleaner `toggle_button` hierarchy.
-pub fn accent_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    toggle_button(ui, label, active)
-}
-
 /// Render a crisp edge-to-edge full-width bar `Frame` (never shrink-wraps into ragged boxes).
 pub fn full_width_bar<R>(
     ui: &mut egui::Ui,

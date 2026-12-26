@@ -85,7 +85,11 @@ impl WorkspaceManager {
 
         let mut mgr = Self {
             config_path,
-            workspace_dirs: saved.workspace_dirs,
+            workspace_dirs: saved
+                .workspace_dirs
+                .into_iter()
+                .filter(|d| !is_build_target_dir(d))
+                .collect(),
             recent_projects: saved
                 .recent_projects
                 .into_iter()
@@ -119,7 +123,7 @@ impl WorkspaceManager {
 
         let mut changed = false;
         for c in candidates {
-            if c.is_dir() {
+            if c.is_dir() && !is_build_target_dir(&c) {
                 let norm = canonical_or_self(&c);
                 if !self
                     .workspace_dirs
@@ -404,6 +408,11 @@ fn sanitize_slug(name: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+fn is_build_target_dir(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case("target"))
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
