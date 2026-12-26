@@ -12,20 +12,20 @@ Licensed under **Apache-2.0** (strictly isolated from GPL-3.0 OpenEMS/CSXCAD via
 ```bash
 cargo run --release -p gpuems-app
 ```
-Use the top-bar mode switch **`[ PROJECTS | SCHEMATIC | 3D EM ]`** (with compact `PROJECT`, `EDIT`, `SOLVER`, `EXPORT` dropdown menus and a dedicated bottom status bar):
-- **`PROJECTS` Hub**: Workspace folder scanner (`*.gpuems.json`), recent projects, `+ NEW PROJECT`, project duplication, multi-variant script switching, and project-local `parts/*.part.json` discovery (includes `examples/dipole/`, `examples/manager_tree_5g8/`, and `examples/patch_array_4x4_5g8/`).
+Use the slim desktop menu bar (`File | Edit | View | Solver | Settings`, `Ctrl+,`) and workspace tabs **`[ PROJECTS | SCHEMATIC | 3D EM ]`** (`Ctrl+1/2/3`) with a dedicated bottom status bar:
+- **`PROJECTS` Hub**: Searchable, clickable project cards (`*.gpuems.json`), `+ NEW PROJECT`, project duplication, multi-variant script switching, and workspace folder management in `Settings -> Editor & Workspace` (includes `examples/dipole/`, `examples/manager_tree_5g8/`, and `examples/patch_array_4x4_5g8/`).
 - **`3D EM` Mode**:
-  - **Left pane**: Sandboxed Luau script editor (`Ctrl+Enter` compile & run, `Ctrl+S` save, `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` undo/redo, variant switcher when a project defines variants).
-  - **Right top**:
-    - **`2D SLICE`**: Hardware-accelerated `wgpu` live field slice with physical graded-mesh coordinate lookup, cursor-centered zoom, drag pan, `XY`/`XZ`/`YZ`, `|E|`/`Ex`/`Ey`/`Ez`/`|H|`, colormaps, linear/dB, geometry & grid overlays.
-    - **`3D VIEW`**: Depth-buffered `wgpu` 3D orbit viewport with solid/wireframe geometry meshes, live movable `XY`/`XZ`/`YZ` field cut planes, and 3D far-field directivity balloon overlay.
-    - **`S-PARAMS`**: Live broadband $S_{ij}$ dB magnitude plot & Smith chart computed from true port $V(t)$ and Ampère-loop $I(t)$ waves, sequential multi-port `SWEEP PORTS`, and **Touchstone `.sNp` export** (`.s1p`–`.s17p`).
-    - **`FAR-FIELD`**: On-GPU Huygens surface DFT + exact NF2FF far-field solver with 2D E-plane / H-plane polar radiation patterns, peak directivity (dBi), and total radiated power.
-  - **Right bottom**: Simulation console (Luau `print()`, diagnostics, GPU throughput, OpenEMS logs).
+  - **Left pane**: Collapsible sandboxed Luau script editor (`Ctrl+B`, pinned line numbers, `F5` run/pause, `Ctrl+Enter` rebuild & run, `Ctrl+S` save, `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` undo/redo, variant switcher when defined).
+  - **Right top**: Unified viewport tab strip with docked **`RUN`/`PAUSE`/`RE-RUN`**, **`STEP`**, **`RESET`** transport controls:
+    - **`3D VIEW`**: Depth-buffered `wgpu` 3D orbit viewport with solid/wireframe geometry meshes, live movable `XY`/`XZ`/`YZ` field cut planes, 3D far-field directivity lobe, corner XYZ axis triad, and a compact `DISPLAY` popover (`0`/`7`/`1`/`F` camera hotkeys).
+    - **`2D SLICE`**: Hardware-accelerated `wgpu` live field slice with physical graded-mesh coordinate lookup, cursor-centered zoom, drag pan, colorbar legend, hover coordinate/value readout, and `DISPLAY` popover.
+    - **`S-PARAMS`**: Live broadband $S_{ij}$ dB magnitude plot (`-10 dB` reference line + automatic dip marker) & Smith chart computed from true port $V(t)$ and Ampère-loop $I(t)$ waves, `Solver -> Sweep All Ports`, and **Touchstone `.sNp` export** (`File -> Export`).
+    - **`FAR-FIELD`**: On-GPU Huygens surface DFT + exact NF2FF far-field solver with interactive 2D E-plane / H-plane polar radiation patterns, peak directivity (dBi), and total radiated power.
+  - **Right bottom**: Collapsible simulation console (`Ctrl+J`, Luau `print()`, diagnostics, GPU throughput, OpenEMS logs).
 - **`SCHEMATIC` Mode (Qucs-Style RF Workbench)**:
-  - Drag-to-place categorized visual vector preview palette (`ANTENNA`: `MPATCH`, `MDIPOLE`, `MSTUB`; `MICROSTRIP`: `MLIN`, `MTEE`, `MCROSS`, `MBEND`, `MMBEND`, `MSTEP`, `MCOUPLED`, `MGAP`, `MVIA`, `MOPEN`; `LUMPED`: `Pac`, `GND`, `R`, `L`, `C`; `JSON`: custom `*.part.json` project parts) with live grid-snapped ghost previews (`R` rotates mid-drag) + LineCalc microstrip synthesizer + `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` undo/redo with drag coalescing.
-  - **Live `<2 ms` Fast Preview**: Instant Hammerstad–Jensen / Kirschning–Jansen analytical MNA S-parameter & Smith chart sweep + 2D copper footprint preview as you drag sliders or edit dimensions.
-  - **1-Click `COMPILE -> 3D EM` & PCB CAM Export**: Generates clean parametric Luau geometry + graded FDTD mesh + lumped ports for full-wave GPU verification, and exports manufacturing-ready **RS-274X Gerber + Excellon drill** packages or **KiCad `.kicad_pcb`** files (plus Touchstone `.sNp`) from either Schematic Mode or 3D EM planar scenes.
+  - Drag-to-place categorized visual vector preview palette (`ANT`, `MS`, `LUMP`, `JSON`) with live grid-snapped ghost previews (`R` rotates) + tabbed `INSPECT` / `MSUB` / `LINECALC` dock (with 1-click `+ DROP MLIN` / `APPLY TO MLIN`).
+  - **Live `<2 ms` Fast Preview**: Instant Hammerstad–Jensen / Kirschning–Jansen analytical MNA S-parameter & vertically stacked Smith chart sweep + zoomable `2D COPPER` footprint preview.
+  - **1-Click `COMPILE -> 3D EM` & PCB CAM Export**: Generates clean parametric Luau geometry + graded FDTD mesh + lumped ports for full-wave GPU verification, and exports manufacturing-ready **RS-274X Gerber + Excellon drill** packages or **KiCad `.kicad_pcb`** files via `File -> Export`.
 
 ### Run the Release GPU Throughput Benchmark
 ```bash
