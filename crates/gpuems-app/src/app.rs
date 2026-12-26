@@ -739,9 +739,6 @@ impl GpuemsApp {
                 self.preview_tab = PreviewTab::View3D;
                 self.compile_and_load(false);
             }
-            SchematicAction::ExportFastSnp(mat) => {
-                self.export_fast_snp(&mat);
-            }
         }
     }
 

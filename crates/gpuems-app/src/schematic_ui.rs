@@ -15,7 +15,8 @@ use gpuems_qucs::{
 use crate::part_preview::{draw_builtin_symbol, draw_custom_part_preview, palette_tile};
 use crate::plots::SParamPlotView;
 use crate::theme::{
-    ACCENT, ACCENT_DARK, BG, BG_DARK, BORDER, ERR, OK, TEXT, TEXT_MUTED, accent_button,
+    ACCENT, ACCENT_DARK, BG, BG_DARK, BORDER, ERR, OK, TEXT, TEXT_MUTED, full_width_bar,
+    left_truncated_label, primary_button, subtle_button, tab_button, toggle_button,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,13 @@ enum CanvasView {
     CopperLayout,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftSubTab {
+    Inspector,
+    Substrate,
+    LineCalc,
+}
+
 const MAX_SCHEMATIC_UNDO: usize = 128;
 
 #[derive(Clone)]
@@ -70,6 +78,7 @@ pub struct SchematicWorkspace {
 
     tool: EditorTool,
     palette_cat: PaletteCategory,
+    left_sub_tab: LeftSubTab,
     canvas_view: CanvasView,
     selected_id: Option<u32>,
     selected_wire: Option<usize>,
@@ -85,9 +94,11 @@ pub struct SchematicWorkspace {
     redo_stack: Vec<SchematicSnapshot>,
     pending_drag_undo: Option<SchematicSnapshot>,
 
-    // Canvas camera
+    // Canvas & Copper cameras
     grid_px: f32,
     pan: Vec2,
+    copper_zoom: f32,
+    copper_pan: Vec2,
 
     // LineCalc scratch state
     calc_z0: f64,
@@ -117,6 +128,7 @@ impl Default for SchematicWorkspace {
             part_status_msg: None,
             tool: EditorTool::Select,
             palette_cat: PaletteCategory::Antenna,
+            left_sub_tab: LeftSubTab::Substrate,
             canvas_view: CanvasView::Schematic,
             selected_id: None,
             selected_wire: None,
@@ -131,6 +143,8 @@ impl Default for SchematicWorkspace {
             pending_drag_undo: None,
             grid_px: 22.0,
             pan: Vec2::ZERO,
+            copper_zoom: 1.0,
+            copper_pan: Vec2::ZERO,
             calc_z0: 50.0,
             calc_deg: 90.0,
             fast_sparam,
@@ -142,11 +156,10 @@ impl Default for SchematicWorkspace {
     }
 }
 
-/// Action returned from `SchematicWorkspace::ui` when the user triggers 3D EM compilation or export.
+/// Action returned from `SchematicWorkspace::ui` when the user triggers 3D EM compilation.
 pub enum SchematicAction {
     None,
     CompileTo3dEm { luau_source: String, name: String },
-    ExportFastSnp(SParamMatrix),
 }
 
 impl SchematicWorkspace {
@@ -418,7 +431,7 @@ impl SchematicWorkspace {
 
         // Keyboard shortcuts on schematic canvas (check Ctrl+Shift+Z / Ctrl+Y before Ctrl+Z)
         let wants_kb = ui.ctx().egui_wants_keyboard_input();
-        let (key_redo, key_undo, key_r, key_del, key_esc, key_space) = ui.input_mut(|i| {
+        let (key_redo, key_undo, key_r, key_del, key_esc, key_space, key_f) = ui.input_mut(|i| {
             let redo = !wants_kb
                 && (i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -432,6 +445,7 @@ impl SchematicWorkspace {
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::F) && !i.modifiers.command,
             )
         });
         if key_esc {
@@ -439,6 +453,9 @@ impl SchematicWorkspace {
             self.wire_start = None;
             self.canvas_drag = CanvasDrag::None;
             self.dragging_part = None;
+        }
+        if key_f && !wants_kb {
+            self.fit_active_view();
         }
         if key_space
             && !wants_kb
@@ -462,59 +479,44 @@ impl SchematicWorkspace {
             self.delete_selected();
         }
 
-        // Left Panel: Visual Component Palette + Custom JSON Parts + MSUB + LineCalc + Inspector
+        // Proportional 3-pane split so center Schematic Canvas ALWAYS keeps generous ~50% width
+        let total_w = ui.available_width();
+        let left_default = (total_w * 0.20).clamp(245.0, 295.0);
+        let right_default = (total_w * 0.30).clamp(280.0, 440.0);
+
+        // Left Panel: Visual Component Palette + Tabbed Inspector / Substrate / LineCalc
         egui::Panel::left("qucs_left_dock")
             .resizable(true)
-            .default_size(310.0)
-            .min_size(275.0)
+            .default_size(left_default)
+            .min_size(230.0)
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(4)))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("qucs_left_scroll")
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                         self.left_palette_and_inspector(ui);
                     });
             });
 
-        // Right Panel: Live <2ms QUCS Fast S-Parameter + Smith Chart Preview
+        // Right Panel: Live <2ms QUCS Fast S-Parameter + Stacked Smith Chart Preview (single clean header)
         egui::Panel::right("qucs_right_preview")
             .resizable(true)
-            .default_size(480.0)
-            .min_size(320.0)
+            .default_size(right_default)
+            .min_size(240.0)
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(4)))
             .show(ui, |ui| {
-                Frame::new()
-                    .fill(BG)
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(CornerRadius::ZERO)
-                    .inner_margin(Margin::symmetric(8, 5))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("FAST RF PREVIEW").color(ACCENT));
-                            ui.label(
-                                RichText::new(format!("{:.2} ms", self.fast_ms))
-                                    .color(OK)
-                                    .small(),
-                            );
-                            ui.separator();
-                            if accent_button(ui, "EXPORT .sNp", false).clicked() {
-                                action = SchematicAction::ExportFastSnp(self.fast_sparam.clone());
-                            }
-                            if accent_button(ui, "COMPILE -> 3D", true).clicked() {
-                                action = self.compile_action();
-                            }
-                        });
-                    });
-
-                self.plot_view
-                    .ui(ui, Some(&self.fast_sparam), "ANALYTICAL S-PARAMS");
+                let hdr = format!("FAST RF  {:.2} ms", self.fast_ms);
+                self.plot_view.ui(ui, Some(&self.fast_sparam), &hdr);
             });
 
-        // Center Panel: Interactive Schematic Canvas or 2D Copper Footprint Preview
+        // Center Panel: Interactive Schematic Canvas or Zoomable 2D Copper Footprint Preview
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(4)))
             .show(ui, |ui| {
-                self.center_canvas(ui);
+                if self.center_canvas(ui) {
+                    action = self.compile_action();
+                }
             });
 
         // Floating drag ghost when dragging a palette part before entering the canvas
@@ -542,86 +544,86 @@ impl SchematicWorkspace {
         action
     }
 
+    fn fit_active_view(&mut self) {
+        match self.canvas_view {
+            CanvasView::Schematic => {
+                self.pan = Vec2::ZERO;
+                self.grid_px = 22.0;
+            }
+            CanvasView::CopperLayout => {
+                self.copper_pan = Vec2::ZERO;
+                self.copper_zoom = 1.0;
+            }
+        }
+    }
+
     fn left_palette_and_inspector(&mut self, ui: &mut egui::Ui) {
-        // Active project schematic header (no hardcoded presets)
+        // Full-width schematic title (Clear lives cleanly in Edit -> Clear Schematic)
         Frame::new()
             .fill(BG_DARK)
             .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(CornerRadius::ZERO)
             .inner_margin(Margin::same(6))
             .show(ui, |ui| {
-                ui.label(RichText::new("PROJECT SCHEMATIC").color(ACCENT).small());
-                ui.horizontal(|ui| {
-                    let before = self.snapshot();
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.schematic.name).desired_width(195.0),
-                    );
-                    if resp.changed() {
-                        self.record_continuous_edit(before);
-                    }
-                    if accent_button(ui, "CLEAR", false)
-                        .on_hover_text("Clear all components and wires (undoable)")
-                        .clicked()
-                    {
-                        self.clear_schematic();
-                    }
-                });
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("SCHEMATIC").color(ACCENT).small());
+                let before = self.snapshot();
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.schematic.name)
+                        .desired_width(f32::INFINITY),
+                );
+                if resp.changed() {
+                    self.record_continuous_edit(before);
+                }
             });
 
         ui.add_space(4.0);
 
-        // Categorized Visual Component & Antenna Palette
-        let mut hovered_builtin: Option<(&'static str, &'static str)> = None;
-        let mut hovered_custom: Option<String> = None;
-
+        // Full-width categorized visual parts palette (hover tooltips instead of layout-shifting card)
         Frame::new()
             .fill(BG_DARK)
             .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(CornerRadius::ZERO)
             .inner_margin(Margin::same(6))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("PARTS PALETTE").color(ACCENT).small());
+                    ui.label(RichText::new("PARTS").color(ACCENT).small());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if accent_button(ui, &format!("ROT {}°", self.place_rot), false).clicked() {
+                        if subtle_button(ui, &format!("{}°", self.place_rot))
+                            .on_hover_text("Placement rotation (press R while dragging)")
+                            .clicked()
+                        {
                             self.place_rot = (self.place_rot + 90) % 360;
-                        }
-                        if accent_button(ui, "WIRE", self.tool == EditorTool::Wire).clicked() {
-                            self.tool = EditorTool::Wire;
-                            self.wire_start = None;
-                        }
-                        if accent_button(ui, "SEL", self.tool == EditorTool::Select).clicked() {
-                            self.tool = EditorTool::Select;
-                            self.wire_start = None;
                         }
                     });
                 });
 
-                ui.add_space(4.0);
+                ui.add_space(3.0);
 
-                // Category tabs
+                // Compact underline category tabs
                 ui.horizontal_wrapped(|ui| {
-                    if accent_button(ui, "ANTENNA", self.palette_cat == PaletteCategory::Antenna)
+                    if tab_button(ui, "ANT", self.palette_cat == PaletteCategory::Antenna)
+                        .on_hover_text("Antennas & Stubs")
                         .clicked()
                     {
                         self.palette_cat = PaletteCategory::Antenna;
                     }
-                    if accent_button(
-                        ui,
-                        "MICROSTRIP",
-                        self.palette_cat == PaletteCategory::Microstrip,
-                    )
-                    .clicked()
+                    if tab_button(ui, "MS", self.palette_cat == PaletteCategory::Microstrip)
+                        .on_hover_text("Microstrip Elements")
+                        .clicked()
                     {
                         self.palette_cat = PaletteCategory::Microstrip;
                     }
-                    if accent_button(ui, "LUMPED", self.palette_cat == PaletteCategory::Lumped)
+                    if tab_button(ui, "LUMP", self.palette_cat == PaletteCategory::Lumped)
+                        .on_hover_text("Ports, Ground & RLC")
                         .clicked()
                     {
                         self.palette_cat = PaletteCategory::Lumped;
                     }
                     let custom_lbl = format!("JSON ({})", self.part_lib.parts.len());
-                    if accent_button(ui, &custom_lbl, self.palette_cat == PaletteCategory::Custom)
+                    if tab_button(ui, &custom_lbl, self.palette_cat == PaletteCategory::Custom)
+                        .on_hover_text("Custom project *.part.json definitions")
                         .clicked()
                     {
                         self.palette_cat = PaletteCategory::Custom;
@@ -635,9 +637,18 @@ impl SchematicWorkspace {
                 match self.palette_cat {
                     PaletteCategory::Antenna => {
                         const ITEMS: &[(&str, &str)] = &[
-                            ("MPATCH", "Inset-fed rectangular microstrip patch antenna (cavity model + 3D EM)."),
-                            ("MDIPOLE", "Printed half-wave dipole radiating element."),
-                            ("MSTUB", "Open or via-shorted microstrip matching stub."),
+                            (
+                                "MPATCH",
+                                "Inset-fed rectangular microstrip patch antenna — drag or double-click to place.",
+                            ),
+                            (
+                                "MDIPOLE",
+                                "Printed half-wave dipole radiating element — drag or double-click to place.",
+                            ),
+                            (
+                                "MSTUB",
+                                "Open or via-shorted microstrip matching stub — drag or double-click to place.",
+                            ),
                         ];
                         egui::Grid::new("palette_ant_grid")
                             .num_columns(3)
@@ -649,10 +660,8 @@ impl SchematicWorkspace {
                                         || self.preview_part == Some(DraggedPart::Builtin(code));
                                     let r = palette_tile(ui, code, active, |p, rect| {
                                         draw_builtin_symbol(p, rect, code, place_rot);
-                                    });
-                                    if r.hovered() {
-                                        hovered_builtin = Some((code, desc));
-                                    }
+                                    })
+                                    .on_hover_text(desc);
                                     if r.drag_started_by(egui::PointerButton::Primary) {
                                         self.dragging_part = Some(DraggedPart::Builtin(code));
                                         self.preview_part = Some(DraggedPart::Builtin(code));
@@ -694,10 +703,8 @@ impl SchematicWorkspace {
                                         || self.preview_part == Some(DraggedPart::Builtin(code));
                                     let r = palette_tile(ui, code, active, |p, rect| {
                                         draw_builtin_symbol(p, rect, code, place_rot);
-                                    });
-                                    if r.hovered() {
-                                        hovered_builtin = Some((code, desc));
-                                    }
+                                    })
+                                    .on_hover_text(desc);
                                     if r.drag_started_by(egui::PointerButton::Primary) {
                                         self.dragging_part = Some(DraggedPart::Builtin(code));
                                         self.preview_part = Some(DraggedPart::Builtin(code));
@@ -734,10 +741,8 @@ impl SchematicWorkspace {
                                         || self.preview_part == Some(DraggedPart::Builtin(code));
                                     let r = palette_tile(ui, code, active, |p, rect| {
                                         draw_builtin_symbol(p, rect, code, place_rot);
-                                    });
-                                    if r.hovered() {
-                                        hovered_builtin = Some((code, desc));
-                                    }
+                                    })
+                                    .on_hover_text(desc);
                                     if r.drag_started_by(egui::PointerButton::Primary) {
                                         self.dragging_part = Some(DraggedPart::Builtin(code));
                                         self.preview_part = Some(DraggedPart::Builtin(code));
@@ -758,18 +763,20 @@ impl SchematicWorkspace {
                     }
                     PaletteCategory::Custom => {
                         ui.horizontal(|ui| {
-                            if accent_button(ui, "+ IMPORT .part.json", false).clicked() {
-                                self.import_part_json_dialog();
-                            }
-                            if accent_button(ui, "+ NEW", false)
-                                .on_hover_text("Create a new starter *.part.json in project parts/")
-                                .clicked()
-                            {
-                                self.create_starter_part_json();
-                            }
-                            if accent_button(ui, "RELOAD", false).clicked() {
-                                self.reload_project_parts();
-                            }
+                            ui.menu_button("+ MANAGE PARTS", |ui| {
+                                if ui.button("Import *.part.json...").clicked() {
+                                    self.import_part_json_dialog();
+                                    ui.close();
+                                }
+                                if ui.button("New Starter Part JSON").clicked() {
+                                    self.create_starter_part_json();
+                                    ui.close();
+                                }
+                                if ui.button("Reload Project parts/").clicked() {
+                                    self.reload_project_parts();
+                                    ui.close();
+                                }
+                            });
                         });
                         if let Some(msg) = &self.part_status_msg {
                             ui.label(RichText::new(msg).color(OK).small());
@@ -781,7 +788,7 @@ impl SchematicWorkspace {
 
                         if self.part_lib.parts.is_empty() {
                             ui.label(
-                                RichText::new("No custom *.part.json files in this project's parts/ folder. Click + IMPORT or + NEW to add custom antenna/RF parts.")
+                                RichText::new("No custom *.part.json files in project parts/.")
                                     .color(TEXT_MUTED)
                                     .small(),
                             );
@@ -802,14 +809,19 @@ impl SchematicWorkspace {
                                             || self.preview_part
                                                 == Some(DraggedPart::Custom(pid.clone()));
                                         let defaults = def.default_param_values();
+                                        let tip = format!(
+                                            "{} ({} pins, {} params)\n{}",
+                                            def.name,
+                                            def.pins.len(),
+                                            def.params.len(),
+                                            def.description
+                                        );
                                         let r = palette_tile(ui, &def.name, active, |p, rect| {
                                             draw_custom_part_preview(
                                                 p, rect, def, &defaults, &sub, place_rot,
                                             );
-                                        });
-                                        if r.hovered() {
-                                            hovered_custom = Some(pid.clone());
-                                        }
+                                        })
+                                        .on_hover_text(tip);
                                         if r.drag_started_by(egui::PointerButton::Primary) {
                                             self.dragging_part =
                                                 Some(DraggedPart::Custom(pid.clone()));
@@ -841,424 +853,420 @@ impl SchematicWorkspace {
                     self.place_dragged_part(&part, gx, gy);
                     self.canvas_view = CanvasView::Schematic;
                 }
+            });
 
-                // Enlarged Visual Part Preview Card (tracks hover, active drag, or clicked part)
-                let active_part = self.dragging_part.as_ref().or(self.preview_part.as_ref());
-                let preview_builtin = hovered_builtin.or(match active_part {
-                    Some(DraggedPart::Builtin(code)) => {
-                        Some((*code, "Drag onto canvas to place (double-click to drop)."))
+        ui.add_space(4.0);
+
+        // Stable Tabbed Lower Dock: INSPECTOR | SUBSTRATE | LINECALC (full width, never jumps)
+        Frame::new()
+            .fill(BG_DARK)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::ZERO)
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if tab_button(ui, "INSPECT", self.left_sub_tab == LeftSubTab::Inspector)
+                        .clicked()
+                    {
+                        self.left_sub_tab = LeftSubTab::Inspector;
                     }
-                    _ => None,
+                    if tab_button(ui, "MSUB", self.left_sub_tab == LeftSubTab::Substrate).clicked()
+                    {
+                        self.left_sub_tab = LeftSubTab::Substrate;
+                    }
+                    if tab_button(ui, "LINECALC", self.left_sub_tab == LeftSubTab::LineCalc)
+                        .clicked()
+                    {
+                        self.left_sub_tab = LeftSubTab::LineCalc;
+                    }
                 });
-                let preview_custom = hovered_custom.or(match active_part {
-                    Some(DraggedPart::Custom(id)) => Some(id.clone()),
-                    _ => None,
-                });
+                ui.separator();
 
-                if preview_builtin.is_some() || preview_custom.is_some() {
-                    ui.add_space(5.0);
-                    Frame::new()
-                        .fill(BG)
-                        .stroke(Stroke::new(1.0, BORDER))
-                        .corner_radius(CornerRadius::ZERO)
-                        .inner_margin(Margin::same(5))
-                        .show(ui, |ui| {
+                match self.left_sub_tab {
+                    LeftSubTab::Inspector => {
+                        if let Some(sel_id) = self.selected_id
+                            && let Some(idx) = self
+                                .schematic
+                                .components
+                                .iter()
+                                .position(|c| c.id == sel_id)
+                        {
+                            let before_inspector = self.snapshot();
+                            let mut delete_me = false;
+                            let mut rotate_me = false;
+                            let mut changed = false;
+
+                            let comp = &mut self.schematic.components[idx];
                             ui.horizontal(|ui| {
-                                let (box_rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(72.0, 56.0),
-                                    egui::Sense::hover(),
+                                let hdr =
+                                    format!("{} ({})", comp.designator, comp.kind.short_type());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if subtle_button(ui, "DEL").clicked() {
+                                            delete_me = true;
+                                        }
+                                        if subtle_button(ui, "ROT").clicked() {
+                                            rotate_me = true;
+                                        }
+                                        let lbl_w = ui.available_width().max(40.0);
+                                        left_truncated_label(
+                                            ui,
+                                            lbl_w,
+                                            RichText::new(&hdr).color(ACCENT).small(),
+                                        )
+                                        .on_hover_text(&hdr);
+                                    },
                                 );
-                                let p = ui.painter().with_clip_rect(box_rect);
-                                p.rect_filled(box_rect, CornerRadius::ZERO, BG_DARK);
-                                p.rect_stroke(
-                                    box_rect,
-                                    CornerRadius::ZERO,
-                                    Stroke::new(1.0, BORDER),
-                                    egui::StrokeKind::Inside,
-                                );
+                            });
+                            ui.add_space(3.0);
 
-                                if let Some(cid) = preview_custom
-                                    && let Some(def) = self.part_lib.get(&cid)
-                                {
-                                    let defaults = def.default_param_values();
-                                    draw_custom_part_preview(
-                                        &p,
-                                        box_rect.shrink(3.0),
-                                        def,
-                                        &defaults,
-                                        &self.schematic.substrate,
-                                        place_rot,
-                                    );
-                                    ui.vertical(|ui| {
-                                        ui.label(RichText::new(&def.name).color(ACCENT).small());
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} pins | {} params | {}",
-                                                def.pins.len(),
-                                                def.params.len(),
-                                                def.category
-                                            ))
-                                            .color(OK)
-                                            .small(),
-                                        );
-                                        if !def.description.is_empty() {
-                                            ui.label(
-                                                RichText::new(&def.description)
-                                                    .color(TEXT_MUTED)
-                                                    .small(),
+                            match &mut comp.kind {
+                                ComponentKind::Mlin { w_mm, l_mm } => {
+                                    changed |= drag_f64(ui, "W [mm]", w_mm, 0.02, 0.05..=25.0);
+                                    changed |= drag_f64(ui, "L [mm]", l_mm, 0.05, 0.1..=120.0);
+                                }
+                                ComponentKind::Mtee {
+                                    w1_mm,
+                                    w2_mm,
+                                    w3_mm,
+                                } => {
+                                    changed |= drag_f64(ui, "W1 [mm]", w1_mm, 0.02, 0.05..=20.0);
+                                    changed |= drag_f64(ui, "W2 [mm]", w2_mm, 0.02, 0.05..=20.0);
+                                    changed |= drag_f64(ui, "W3 [mm]", w3_mm, 0.02, 0.05..=20.0);
+                                }
+                                ComponentKind::Mcross {
+                                    w1_mm,
+                                    w2_mm,
+                                    w3_mm,
+                                    w4_mm,
+                                } => {
+                                    changed |= drag_f64(ui, "W1 [mm]", w1_mm, 0.02, 0.05..=20.0);
+                                    changed |= drag_f64(ui, "W2 [mm]", w2_mm, 0.02, 0.05..=20.0);
+                                    changed |= drag_f64(ui, "W3 [mm]", w3_mm, 0.02, 0.05..=20.0);
+                                    changed |= drag_f64(ui, "W4 [mm]", w4_mm, 0.02, 0.05..=20.0);
+                                }
+                                ComponentKind::Mbend { w_mm } => {
+                                    changed |= drag_f64(ui, "W [mm]", w_mm, 0.02, 0.05..=20.0);
+                                }
+                                ComponentKind::Mmbend { w_mm, miter } => {
+                                    changed |= drag_f64(ui, "W [mm]", w_mm, 0.02, 0.05..=20.0);
+                                    changed |= drag_f64(ui, "Miter", miter, 0.01, 0.0..=0.85);
+                                }
+                                ComponentKind::Mstep { w1_mm, w2_mm } => {
+                                    changed |= drag_f64(ui, "W1 [mm]", w1_mm, 0.02, 0.05..=20.0);
+                                    changed |= drag_f64(ui, "W2 [mm]", w2_mm, 0.02, 0.05..=20.0);
+                                }
+                                ComponentKind::Mcoupled { w_mm, s_mm, l_mm } => {
+                                    changed |= drag_f64(ui, "W [mm]", w_mm, 0.02, 0.05..=20.0);
+                                    changed |= drag_f64(ui, "S [mm]", s_mm, 0.02, 0.05..=10.0);
+                                    changed |= drag_f64(ui, "L [mm]", l_mm, 0.05, 0.1..=120.0);
+                                }
+                                ComponentKind::Mgap { w1_mm, w2_mm, s_mm } => {
+                                    changed |= drag_f64(ui, "W1 [mm]", w1_mm, 0.02, 0.05..=20.0);
+                                    changed |= drag_f64(ui, "W2 [mm]", w2_mm, 0.02, 0.05..=20.0);
+                                    changed |= drag_f64(ui, "S [mm]", s_mm, 0.01, 0.02..=5.0);
+                                }
+                                ComponentKind::Mvia { d_mm } => {
+                                    changed |= drag_f64(ui, "Dia [mm]", d_mm, 0.02, 0.1..=5.0);
+                                }
+                                ComponentKind::Mopen { w_mm } => {
+                                    changed |= drag_f64(ui, "W [mm]", w_mm, 0.02, 0.05..=20.0);
+                                }
+                                ComponentKind::Mpatch {
+                                    w_mm,
+                                    l_mm,
+                                    inset_mm,
+                                    gap_mm,
+                                    feed_w_mm,
+                                    feed_l_mm,
+                                } => {
+                                    changed |=
+                                        drag_f64(ui, "Patch W [mm]", w_mm, 0.05, 2.0..=100.0);
+                                    changed |=
+                                        drag_f64(ui, "Patch L [mm]", l_mm, 0.05, 2.0..=100.0);
+                                    changed |=
+                                        drag_f64(ui, "Inset [mm]", inset_mm, 0.05, 0.0..=20.0);
+                                    changed |= drag_f64(ui, "Gap [mm]", gap_mm, 0.02, 0.1..=5.0);
+                                    changed |=
+                                        drag_f64(ui, "Feed W [mm]", feed_w_mm, 0.02, 0.1..=10.0);
+                                    changed |=
+                                        drag_f64(ui, "Feed L [mm]", feed_l_mm, 0.05, 0.2..=25.0);
+                                }
+                                ComponentKind::Mdipole {
+                                    arm_l_mm,
+                                    arm_w_mm,
+                                    gap_mm,
+                                } => {
+                                    changed |=
+                                        drag_f64(ui, "Arm L [mm]", arm_l_mm, 0.05, 1.0..=100.0);
+                                    changed |=
+                                        drag_f64(ui, "Arm W [mm]", arm_w_mm, 0.02, 0.1..=15.0);
+                                    changed |= drag_f64(ui, "Gap [mm]", gap_mm, 0.02, 0.1..=8.0);
+                                }
+                                ComponentKind::Mstub {
+                                    w_mm,
+                                    l_mm,
+                                    shorted,
+                                } => {
+                                    changed |= drag_f64(ui, "W [mm]", w_mm, 0.02, 0.05..=20.0);
+                                    changed |= drag_f64(ui, "L [mm]", l_mm, 0.05, 0.2..=80.0);
+                                    changed |= ui.checkbox(shorted, "Shorted to GND via").changed();
+                                }
+                                ComponentKind::CustomPart { part_id, params } => {
+                                    if let Some(def) = self.part_lib.get(part_id).cloned() {
+                                        ui.label(RichText::new(&def.name).color(OK).small());
+                                        for (k, spec) in &def.params {
+                                            let entry =
+                                                params.entry(k.clone()).or_insert(spec.default);
+                                            let lbl = if spec.unit.is_empty() {
+                                                k.clone()
+                                            } else {
+                                                format!("{k} [{}]", spec.unit)
+                                            };
+                                            changed |= drag_f64(
+                                                ui,
+                                                &lbl,
+                                                entry,
+                                                spec.step.max(1e-4),
+                                                spec.min..=spec.max,
                                             );
                                         }
-                                    });
-                                } else if let Some((code, desc)) = preview_builtin {
-                                    draw_builtin_symbol(&p, box_rect.shrink(4.0), code, place_rot);
-                                    ui.vertical(|ui| {
-                                        ui.label(RichText::new(code).color(ACCENT).small());
-                                        ui.label(RichText::new(desc).color(TEXT_MUTED).small());
-                                    });
-                                }
-                            });
-                        });
-                }
-            });
-
-        ui.add_space(4.0);
-
-        // Selected Component Inspector
-        if let Some(sel_id) = self.selected_id
-            && let Some(idx) = self
-                .schematic
-                .components
-                .iter()
-                .position(|c| c.id == sel_id)
-        {
-            let before_inspector = self.snapshot();
-            let mut delete_me = false;
-            let mut rotate_me = false;
-            let mut changed = false;
-            Frame::new()
-                .fill(BG_DARK)
-                .stroke(Stroke::new(1.0, ACCENT))
-                .corner_radius(CornerRadius::ZERO)
-                .inner_margin(Margin::same(6))
-                .show(ui, |ui| {
-                    let comp = &mut self.schematic.components[idx];
-                    ui.horizontal(|ui| {
-                        let hdr = format!("{} ({})", comp.designator, comp.kind.short_type());
-                        let lbl_w = (ui.available_width() - 88.0).max(60.0);
-                        ui.add_sized(
-                            [lbl_w, 18.0],
-                            egui::Label::new(RichText::new(&hdr).color(ACCENT))
-                                .truncate()
-                                .halign(egui::Align::LEFT),
-                        )
-                        .on_hover_text(&hdr);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if accent_button(ui, "DEL", false).clicked() {
-                                delete_me = true;
-                            }
-                            if accent_button(ui, "ROT", false).clicked() {
-                                rotate_me = true;
-                            }
-                        });
-                    });
-
-                    match &mut comp.kind {
-                        ComponentKind::Mlin { w_mm, l_mm } => {
-                            changed |= drag_f64(ui, "W [mm]", w_mm, 0.02, 0.05..=25.0);
-                            changed |= drag_f64(ui, "L [mm]", l_mm, 0.05, 0.1..=120.0);
-                        }
-                        ComponentKind::Mtee {
-                            w1_mm,
-                            w2_mm,
-                            w3_mm,
-                        } => {
-                            changed |= drag_f64(ui, "W1 [mm]", w1_mm, 0.02, 0.05..=20.0);
-                            changed |= drag_f64(ui, "W2 [mm]", w2_mm, 0.02, 0.05..=20.0);
-                            changed |= drag_f64(ui, "W3 [mm]", w3_mm, 0.02, 0.05..=20.0);
-                        }
-                        ComponentKind::Mcross {
-                            w1_mm,
-                            w2_mm,
-                            w3_mm,
-                            w4_mm,
-                        } => {
-                            changed |= drag_f64(ui, "W1 [mm]", w1_mm, 0.02, 0.05..=20.0);
-                            changed |= drag_f64(ui, "W2 [mm]", w2_mm, 0.02, 0.05..=20.0);
-                            changed |= drag_f64(ui, "W3 [mm]", w3_mm, 0.02, 0.05..=20.0);
-                            changed |= drag_f64(ui, "W4 [mm]", w4_mm, 0.02, 0.05..=20.0);
-                        }
-                        ComponentKind::Mbend { w_mm } => {
-                            changed |= drag_f64(ui, "W [mm]", w_mm, 0.02, 0.05..=20.0);
-                        }
-                        ComponentKind::Mmbend { w_mm, miter } => {
-                            changed |= drag_f64(ui, "W [mm]", w_mm, 0.02, 0.05..=20.0);
-                            changed |= drag_f64(ui, "Miter", miter, 0.01, 0.0..=0.85);
-                        }
-                        ComponentKind::Mstep { w1_mm, w2_mm } => {
-                            changed |= drag_f64(ui, "W1 [mm]", w1_mm, 0.02, 0.05..=20.0);
-                            changed |= drag_f64(ui, "W2 [mm]", w2_mm, 0.02, 0.05..=20.0);
-                        }
-                        ComponentKind::Mcoupled { w_mm, s_mm, l_mm } => {
-                            changed |= drag_f64(ui, "W [mm]", w_mm, 0.02, 0.05..=20.0);
-                            changed |= drag_f64(ui, "S [mm]", s_mm, 0.02, 0.05..=10.0);
-                            changed |= drag_f64(ui, "L [mm]", l_mm, 0.05, 0.1..=120.0);
-                        }
-                        ComponentKind::Mgap { w1_mm, w2_mm, s_mm } => {
-                            changed |= drag_f64(ui, "W1 [mm]", w1_mm, 0.02, 0.05..=20.0);
-                            changed |= drag_f64(ui, "W2 [mm]", w2_mm, 0.02, 0.05..=20.0);
-                            changed |= drag_f64(ui, "S [mm]", s_mm, 0.01, 0.02..=5.0);
-                        }
-                        ComponentKind::Mvia { d_mm } => {
-                            changed |= drag_f64(ui, "Dia [mm]", d_mm, 0.02, 0.1..=5.0);
-                        }
-                        ComponentKind::Mopen { w_mm } => {
-                            changed |= drag_f64(ui, "W [mm]", w_mm, 0.02, 0.05..=20.0);
-                        }
-                        ComponentKind::Mpatch {
-                            w_mm,
-                            l_mm,
-                            inset_mm,
-                            gap_mm,
-                            feed_w_mm,
-                            feed_l_mm,
-                        } => {
-                            changed |= drag_f64(ui, "Patch W [mm]", w_mm, 0.05, 2.0..=100.0);
-                            changed |= drag_f64(ui, "Patch L [mm]", l_mm, 0.05, 2.0..=100.0);
-                            changed |= drag_f64(ui, "Inset [mm]", inset_mm, 0.05, 0.0..=20.0);
-                            changed |= drag_f64(ui, "Gap [mm]", gap_mm, 0.02, 0.1..=5.0);
-                            changed |= drag_f64(ui, "Feed W [mm]", feed_w_mm, 0.02, 0.1..=10.0);
-                            changed |= drag_f64(ui, "Feed L [mm]", feed_l_mm, 0.05, 0.2..=25.0);
-                        }
-                        ComponentKind::Mdipole {
-                            arm_l_mm,
-                            arm_w_mm,
-                            gap_mm,
-                        } => {
-                            changed |= drag_f64(ui, "Arm L [mm]", arm_l_mm, 0.05, 1.0..=100.0);
-                            changed |= drag_f64(ui, "Arm W [mm]", arm_w_mm, 0.02, 0.1..=15.0);
-                            changed |= drag_f64(ui, "Gap [mm]", gap_mm, 0.02, 0.1..=8.0);
-                        }
-                        ComponentKind::Mstub {
-                            w_mm,
-                            l_mm,
-                            shorted,
-                        } => {
-                            changed |= drag_f64(ui, "W [mm]", w_mm, 0.02, 0.05..=20.0);
-                            changed |= drag_f64(ui, "L [mm]", l_mm, 0.05, 0.2..=80.0);
-                            changed |= ui.checkbox(shorted, "Shorted to GND via").changed();
-                        }
-                        ComponentKind::CustomPart { part_id, params } => {
-                            if let Some(def) = self.part_lib.get(part_id).cloned() {
-                                ui.label(RichText::new(&def.name).color(OK).small());
-                                for (k, spec) in &def.params {
-                                    let entry = params.entry(k.clone()).or_insert(spec.default);
-                                    let lbl = if spec.unit.is_empty() {
-                                        k.clone()
                                     } else {
-                                        format!("{k} [{}]", spec.unit)
-                                    };
-                                    changed |= drag_f64(
-                                        ui,
-                                        &lbl,
-                                        entry,
-                                        spec.step.max(1e-4),
-                                        spec.min..=spec.max,
+                                        ui.label(
+                                            RichText::new(format!("Missing part JSON '{part_id}'"))
+                                                .color(ERR)
+                                                .small(),
+                                        );
+                                    }
+                                }
+                                ComponentKind::Resistor { ohms } => {
+                                    changed |= drag_f64(ui, "R [Ohm]", ohms, 0.5, 0.1..=100_000.0);
+                                }
+                                ComponentKind::Inductor { nh } => {
+                                    changed |= drag_f64(ui, "L [nH]", nh, 0.05, 0.01..=10_000.0);
+                                }
+                                ComponentKind::Capacitor { pf } => {
+                                    changed |= drag_f64(ui, "C [pF]", pf, 0.05, 0.01..=10_000.0);
+                                }
+                                ComponentKind::Port {
+                                    port_num,
+                                    z0,
+                                    excite,
+                                } => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Port #        ")
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        changed |= ui
+                                            .add(egui::DragValue::new(port_num).range(1..=32))
+                                            .changed();
+                                    });
+                                    changed |= drag_f64(ui, "Z0 [Ohm]", z0, 0.5, 1.0..=1000.0);
+                                    changed |= ui.checkbox(excite, "Excite in 3D EM").changed();
+                                }
+                                ComponentKind::Gnd => {
+                                    ui.label(
+                                        RichText::new("Reference Ground Node")
+                                            .color(TEXT_MUTED)
+                                            .small(),
                                     );
                                 }
-                            } else {
-                                ui.label(
-                                    RichText::new(format!("Missing part JSON '{part_id}'"))
-                                        .color(ERR)
-                                        .small(),
-                                );
                             }
+                            if changed {
+                                self.dirty = true;
+                                self.record_continuous_edit(before_inspector);
+                            }
+                            if rotate_me {
+                                self.rotate_selected();
+                            }
+                            if delete_me {
+                                self.delete_selected();
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "Select a component on the schematic to edit its parameters.",
+                                )
+                                .color(TEXT_MUTED)
+                                .small(),
+                            );
                         }
-                        ComponentKind::Resistor { ohms } => {
-                            changed |= drag_f64(ui, "R [Ohm]", ohms, 0.5, 0.1..=100_000.0);
+                    }
+                    LeftSubTab::Substrate => {
+                        let before_msub = self.snapshot();
+                        let mut msub_changed = false;
+                        msub_changed |= drag_f64(
+                            ui,
+                            "eps_r",
+                            &mut self.schematic.substrate.eps_r,
+                            0.02,
+                            1.0..=30.0,
+                        );
+                        msub_changed |= drag_f64(
+                            ui,
+                            "h [mm]",
+                            &mut self.schematic.substrate.h_mm,
+                            0.01,
+                            0.05..=10.0,
+                        );
+                        msub_changed |= drag_f64(
+                            ui,
+                            "tan_d",
+                            &mut self.schematic.substrate.tan_d,
+                            0.0002,
+                            0.0..=0.2,
+                        );
+                        msub_changed |= drag_f64(
+                            ui,
+                            "f0 [GHz]",
+                            &mut self.schematic.sweep.f0_ghz,
+                            0.05,
+                            0.1..=100.0,
+                        );
+                        msub_changed |= drag_f64(
+                            ui,
+                            "f_start [GHz]",
+                            &mut self.schematic.sweep.f_start_ghz,
+                            0.1,
+                            0.05..=60.0,
+                        );
+                        msub_changed |= drag_f64(
+                            ui,
+                            "f_stop  [GHz]",
+                            &mut self.schematic.sweep.f_stop_ghz,
+                            0.1,
+                            0.1..=100.0,
+                        );
+                        if msub_changed {
+                            self.record_continuous_edit(before_msub);
+                            self.dirty = true;
                         }
-                        ComponentKind::Inductor { nh } => {
-                            changed |= drag_f64(ui, "L [nH]", nh, 0.05, 0.01..=10_000.0);
-                        }
-                        ComponentKind::Capacitor { pf } => {
-                            changed |= drag_f64(ui, "C [pF]", pf, 0.05, 0.01..=10_000.0);
-                        }
-                        ComponentKind::Port {
-                            port_num,
-                            z0,
-                            excite,
-                        } => {
-                            ui.horizontal(|ui| {
-                                ui.label("Port #");
-                                changed |= ui
-                                    .add(egui::DragValue::new(port_num).range(1..=32))
-                                    .changed();
+                    }
+                    LeftSubTab::LineCalc => {
+                        drag_f64(ui, "Target Z0 [Ω]", &mut self.calc_z0, 0.5, 5.0..=250.0);
+                        drag_f64(ui, "Elec Len [°]", &mut self.calc_deg, 1.0, 1.0..=360.0);
+                        let f0 = self.schematic.sweep.f0_ghz.max(0.1) * 1e9;
+                        let w = synthesize_mlin_width(&self.schematic.substrate, self.calc_z0, f0);
+                        let l =
+                            electrical_length_mm(&self.schematic.substrate, w, self.calc_deg, f0);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "@ {:.2} GHz: W = {w:.3} mm, L = {l:.3} mm",
+                                self.schematic.sweep.f0_ghz
+                            ))
+                            .color(OK)
+                            .small(),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if subtle_button(ui, "+ DROP MLIN")
+                                .on_hover_text("Place a synthesized MLIN on the schematic canvas")
+                                .clicked()
+                            {
+                                let gx = (-self.pan.x / self.grid_px).round() as i32;
+                                let gy = (-self.pan.y / self.grid_px).round() as i32;
+                                let id = self.schematic.next_id();
+                                self.push_undo();
+                                self.schematic.components.push(ComponentInst {
+                                    id,
+                                    designator: format!("MLIN{id}"),
+                                    x: gx,
+                                    y: gy,
+                                    rot_deg: self.place_rot,
+                                    kind: ComponentKind::Mlin {
+                                        w_mm: (w * 1000.0).round() / 1000.0,
+                                        l_mm: (l * 1000.0).round() / 1000.0,
+                                    },
+                                });
+                                self.selected_id = Some(id);
+                                self.left_sub_tab = LeftSubTab::Inspector;
+                                self.canvas_view = CanvasView::Schematic;
+                                self.dirty = true;
+                            }
+                            let can_apply = self.selected_id.is_some_and(|sid| {
+                                self.schematic.components.iter().any(|c| {
+                                    c.id == sid && matches!(c.kind, ComponentKind::Mlin { .. })
+                                })
                             });
-                            changed |= drag_f64(ui, "Z0 [Ohm]", z0, 0.5, 1.0..=1000.0);
-                            changed |= ui.checkbox(excite, "Excite in 3D EM").changed();
-                        }
-                        ComponentKind::Gnd => {
-                            ui.label(RichText::new("Reference Ground Node").color(TEXT_MUTED));
-                        }
+                            if ui
+                                .add_enabled(
+                                    can_apply,
+                                    egui::Button::new("APPLY TO MLIN")
+                                        .corner_radius(CornerRadius::ZERO),
+                                )
+                                .on_hover_text("Update the selected MLIN's W and L")
+                                .clicked()
+                                && let Some(sid) = self.selected_id
+                            {
+                                self.push_undo();
+                                if let Some(c) =
+                                    self.schematic.components.iter_mut().find(|c| c.id == sid)
+                                    && let ComponentKind::Mlin { w_mm, l_mm } = &mut c.kind
+                                {
+                                    *w_mm = (w * 1000.0).round() / 1000.0;
+                                    *l_mm = (l * 1000.0).round() / 1000.0;
+                                    self.dirty = true;
+                                }
+                            }
+                        });
                     }
-                    if changed {
-                        self.dirty = true;
-                    }
-                });
-            if changed {
-                self.record_continuous_edit(before_inspector);
-            }
-            if rotate_me {
-                self.rotate_selected();
-            }
-            if delete_me {
-                self.delete_selected();
-            }
-            ui.add_space(4.0);
-        }
-
-        // MSUB Substrate & Sweep
-        let before_msub = self.snapshot();
-        let mut msub_changed = false;
-        Frame::new()
-            .fill(BG_DARK)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::ZERO)
-            .inner_margin(Margin::same(6))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new("MSUB SUBSTRATE & SWEEP")
-                        .color(ACCENT)
-                        .small(),
-                );
-                msub_changed |= drag_f64(
-                    ui,
-                    "eps_r",
-                    &mut self.schematic.substrate.eps_r,
-                    0.02,
-                    1.0..=30.0,
-                );
-                msub_changed |= drag_f64(
-                    ui,
-                    "h [mm]",
-                    &mut self.schematic.substrate.h_mm,
-                    0.01,
-                    0.05..=10.0,
-                );
-                msub_changed |= drag_f64(
-                    ui,
-                    "tan_d",
-                    &mut self.schematic.substrate.tan_d,
-                    0.0002,
-                    0.0..=0.2,
-                );
-                msub_changed |= drag_f64(
-                    ui,
-                    "f_start [GHz]",
-                    &mut self.schematic.sweep.f_start_ghz,
-                    0.1,
-                    0.05..=60.0,
-                );
-                msub_changed |= drag_f64(
-                    ui,
-                    "f_stop  [GHz]",
-                    &mut self.schematic.sweep.f_stop_ghz,
-                    0.1,
-                    0.1..=100.0,
-                );
-            });
-        if msub_changed {
-            self.record_continuous_edit(before_msub);
-            self.dirty = true;
-        }
-
-        ui.add_space(4.0);
-
-        // Built-in Microstrip LineCalc
-        Frame::new()
-            .fill(BG_DARK)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::ZERO)
-            .inner_margin(Margin::same(6))
-            .show(ui, |ui| {
-                ui.label(RichText::new("LINECALC SYNTHESIS").color(ACCENT).small());
-                drag_f64(ui, "Target Z0 [Ω]", &mut self.calc_z0, 0.5, 5.0..=250.0);
-                drag_f64(ui, "Elec Len [°]", &mut self.calc_deg, 1.0, 1.0..=360.0);
-                let f0 = self.schematic.sweep.f0_ghz.max(0.1) * 1e9;
-                let w = synthesize_mlin_width(&self.schematic.substrate, self.calc_z0, f0);
-                let l = electrical_length_mm(&self.schematic.substrate, w, self.calc_deg, f0);
-                ui.label(
-                    RichText::new(format!(
-                        "@ {:.2} GHz -> W = {w:.3} mm | L = {l:.3} mm",
-                        self.schematic.sweep.f0_ghz
-                    ))
-                    .color(OK)
-                    .small(),
-                );
+                }
             });
     }
 
-    fn center_canvas(&mut self, ui: &mut egui::Ui) {
-        Frame::new()
-            .fill(BG)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::ZERO)
-            .inner_margin(Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if accent_button(
-                        ui,
-                        "SCHEMATIC CANVAS",
-                        self.canvas_view == CanvasView::Schematic,
-                    )
-                    .clicked()
-                    {
-                        self.canvas_view = CanvasView::Schematic;
-                    }
-                    if accent_button(
-                        ui,
-                        "2D COPPER LAYOUT",
-                        self.canvas_view == CanvasView::CopperLayout,
-                    )
-                    .clicked()
-                    {
-                        self.canvas_view = CanvasView::CopperLayout;
-                    }
+    fn center_canvas(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut compile_triggered = false;
+
+        full_width_bar(ui, BG, Margin::symmetric(8, 3), |ui| {
+            ui.horizontal(|ui| {
+                if tab_button(ui, "SCHEMATIC", self.canvas_view == CanvasView::Schematic).clicked()
+                {
+                    self.canvas_view = CanvasView::Schematic;
+                }
+                if tab_button(
+                    ui,
+                    "2D COPPER",
+                    self.canvas_view == CanvasView::CopperLayout,
+                )
+                .clicked()
+                {
+                    self.canvas_view = CanvasView::CopperLayout;
+                }
+                if self.canvas_view == CanvasView::Schematic {
                     ui.separator();
-                    if ui
-                        .add_enabled(
-                            self.can_undo(),
-                            egui::Button::new(RichText::new("UNDO").small())
-                                .corner_radius(CornerRadius::ZERO),
-                        )
-                        .on_hover_text("Undo (Ctrl+Z)")
+                    if toggle_button(ui, "SEL", self.tool == EditorTool::Select).clicked() {
+                        self.tool = EditorTool::Select;
+                        self.wire_start = None;
+                    }
+                    if toggle_button(ui, "WIRE", self.tool == EditorTool::Wire).clicked() {
+                        self.tool = EditorTool::Wire;
+                        self.wire_start = None;
+                    }
+                }
+                ui.separator();
+                if subtle_button(ui, "FIT")
+                    .on_hover_text("Reset view pan & zoom (F)")
+                    .clicked()
+                {
+                    self.fit_active_view();
+                }
+
+                // Single primary CTA in Schematic Mode — logically docked on the schematic workspace
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, "COMPILE -> 3D EM")
+                        .on_hover_text("Generate 3D FDTD Luau script and open in 3D EM workspace")
                         .clicked()
                     {
-                        self.undo();
+                        compile_triggered = true;
                     }
-                    if ui
-                        .add_enabled(
-                            self.can_redo(),
-                            egui::Button::new(RichText::new("REDO").small())
-                                .corner_radius(CornerRadius::ZERO),
-                        )
-                        .on_hover_text("Redo (Ctrl+Shift+Z / Ctrl+Y)")
-                        .clicked()
-                    {
-                        self.redo();
-                    }
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!(
-                            "{} comps | {} wires | {} traces",
-                            self.schematic.components.len(),
-                            self.schematic.wires.len(),
-                            self.layout_preview.boxes.len(),
-                        ))
-                        .color(TEXT_MUTED)
-                        .small(),
-                    );
                 });
             });
+        });
 
         Frame::new()
             .fill(BG_DARK)
@@ -1269,6 +1277,8 @@ impl SchematicWorkspace {
                 CanvasView::Schematic => self.paint_schematic_canvas(ui),
                 CanvasView::CopperLayout => self.paint_copper_layout(ui),
             });
+
+        compile_triggered
     }
 
     fn paint_schematic_canvas(&mut self, ui: &mut egui::Ui) {
@@ -1369,6 +1379,7 @@ impl SchematicWorkspace {
                 if let Some(cid) = hit_comp {
                     self.selected_id = Some(cid);
                     self.selected_wire = None;
+                    self.left_sub_tab = LeftSubTab::Inspector;
                     self.canvas_drag = CanvasDrag::MoveComponent(cid);
                 }
             }
@@ -1440,6 +1451,7 @@ impl SchematicWorkspace {
                     if let Some(cid) = hit_comp {
                         self.selected_id = Some(cid);
                         self.selected_wire = None;
+                        self.left_sub_tab = LeftSubTab::Inspector;
                     } else if let Some(w_idx) = self.hit_wire_segment(pos, g2s, 7.0) {
                         self.selected_id = None;
                         self.selected_wire = Some(w_idx);
@@ -1712,7 +1724,7 @@ impl SchematicWorkspace {
         p.text(
             rect.left_bottom() + Vec2::new(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
-            "DRAG PIN -> PIN: WIRE (SPACE: FLIP) | DRAG PART FROM PALETTE | RMB WIRE: DEL | R: ROTATE | RMB DRAG: PAN",
+            "DRAG PIN->PIN: WIRE (SPACE: FLIP) | RMB WIRE: DEL | R: ROTATE | F: FIT",
             egui::FontId::monospace(10.0),
             TEXT_MUTED,
         );
@@ -1821,6 +1833,7 @@ impl SchematicWorkspace {
             let id = inst.id;
             self.schematic.components.push(inst);
             self.selected_id = Some(id);
+            self.left_sub_tab = LeftSubTab::Inspector;
             self.dirty = true;
         }
     }
@@ -1877,25 +1890,40 @@ impl SchematicWorkspace {
         );
     }
 
-    fn paint_copper_layout(&self, ui: &mut egui::Ui) {
+    fn paint_copper_layout(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_size().max(Vec2::splat(100.0));
-        let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::drag());
+
+        // Interactive pan & scroll-zoom on 2D Copper Layout
+        if resp.dragged() {
+            self.copper_pan += resp.drag_delta();
+        }
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.01 {
+                let factor = (1.0 + scroll * 0.0025).clamp(0.75, 1.35);
+                self.copper_zoom = (self.copper_zoom * factor).clamp(0.25, 20.0);
+            }
+        }
+
         let p = ui.painter().with_clip_rect(rect);
 
         let lay = &self.layout_preview;
         let dx = (lay.board_max[0] - lay.board_min[0]).max(1.0);
         let dy = (lay.board_max[1] - lay.board_min[1]).max(1.0);
         let pad = 28.0;
-        let scale = (((rect.width() - pad * 2.0) / dx as f32)
+        let base_scale = (((rect.width() - pad * 2.0) / dx as f32)
             .min((rect.height() - pad * 2.0) / dy as f32))
         .max(1.0);
+        let scale = base_scale * self.copper_zoom;
 
         let cx = 0.5 * (lay.board_min[0] + lay.board_max[0]);
         let cy = 0.5 * (lay.board_min[1] + lay.board_max[1]);
+        let center_scr = rect.center() + self.copper_pan;
         let map = |x: f64, y: f64| -> Pos2 {
             Pos2::new(
-                rect.center().x + ((x - cx) as f32) * scale,
-                rect.center().y - ((y - cy) as f32) * scale,
+                center_scr.x + ((x - cx) as f32) * scale,
+                center_scr.y - ((y - cy) as f32) * scale,
             )
         };
 
@@ -1943,7 +1971,7 @@ impl SchematicWorkspace {
             p.circle_filled(c, (v.radius as f32 * scale).max(3.0), Color32::WHITE);
         }
 
-        // Ports
+        // Ports with crisp dark backdrop pills so labels never wash out over bright amber copper
         for port in &lay.ports {
             let c = map(port.x, port.y);
             let col = if port.excite {
@@ -1952,26 +1980,35 @@ impl SchematicWorkspace {
                 Color32::from_rgb(0x4f, 0xc3, 0xf7)
             };
             p.circle_filled(c, 5.0, col);
-            p.text(
-                c + Vec2::new(7.0, -7.0),
-                egui::Align2::LEFT_BOTTOM,
-                format!("P{} ({:.0}Ω)", port.id, port.z0),
-                egui::FontId::monospace(10.5),
-                TEXT,
+            let txt = format!("P{} ({:.0}Ω)", port.id, port.z0);
+            let galley = p.layout_no_wrap(txt, egui::FontId::monospace(10.0), TEXT);
+            let pill_pos = c + Vec2::new(8.0, -(galley.size().y + 8.0));
+            let pill_rect = Rect::from_min_size(pill_pos, galley.size() + Vec2::new(8.0, 4.0));
+            p.rect_filled(
+                pill_rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0x18, 0x18, 0x18, 225),
             );
+            p.rect_stroke(
+                pill_rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0, col),
+                egui::StrokeKind::Inside,
+            );
+            p.galley(pill_rect.min + Vec2::new(4.0, 2.0), galley, TEXT);
         }
 
         p.text(
             rect.left_bottom() + Vec2::new(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
             format!(
-                "BOARD {:.1} x {:.1} mm | {} COPPER BOXES | {} PORTS",
+                "BOARD {:.1} x {:.1} mm | {} COPPER | {} PORTS | DRAG: PAN | SCROLL: ZOOM | F: FIT",
                 dx,
                 dy,
                 lay.boxes.len(),
                 lay.ports.len()
             ),
-            egui::FontId::monospace(10.5),
+            egui::FontId::monospace(10.0),
             TEXT_MUTED,
         );
     }
